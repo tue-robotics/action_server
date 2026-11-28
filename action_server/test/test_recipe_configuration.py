@@ -63,13 +63,22 @@ def _person_search(action):
     return semantics.object.attributes, type(machine.get_children()["FIND_PERSON"]).__name__
 
 
-def _configure_in_child(robot, recipe, queue):
+def _hold(robot, holding):
+    """Put objects in the mock robot's arms, as an earlier task left them: {arm name: object type}"""
+    for arm_name, object_type in (holding or {}).items():
+        entity = from_entity_info(EntityInfo(id="held-" + object_type, type=object_type))
+        robot._arms[arm_name].gripper.occupied_by = entity
+        robot.ed._dynamic_entities[entity.uuid] = entity
+
+
+def _configure_in_child(robot, recipe, queue, holding=None):
+    _hold(robot, holding)  # in the child process only: every recipe starts from its own arms
     task_manager = TaskManager(robot=robot)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
             result = task_manager.set_up_state_machine(recipe=copy.deepcopy(recipe))
             queue.put({"succeeded": result.succeeded, "missing_field": result.missing_field,
-                       "message": result.message.strip(),
+                       "message": result.message.strip(), "reason": result.reason,
                        "chain": [action.get_name() for action in task_manager._action_sequence],
                        "person_searches": [_person_search(action) for action in task_manager._action_sequence
                                            if _person_search(action)]})
@@ -78,7 +87,7 @@ def _configure_in_child(robot, recipe, queue):
                 type(e).__name__, e), "chain": []})
 
 
-def configure(recipe):
+def configure(recipe, holding=None):
     """
     Configure a recipe (the list of actions) on the mock robot.
 
@@ -90,7 +99,7 @@ def configure(recipe):
     """
     robot = _robot()
     queue = _FORK.Queue()
-    child = _FORK.Process(target=_configure_in_child, args=(robot, recipe, queue))
+    child = _FORK.Process(target=_configure_in_child, args=(robot, recipe, queue, holding))
     child.start()
     child.join(TIME_LIMIT)
     if child.is_alive():
@@ -125,9 +134,9 @@ IT = {"type": "reference"}
 
 
 class RecipeTestCase(unittest.TestCase):
-    def assertChain(self, recipe, chain):
-        """The recipe configures, into exactly this chain of actions"""
-        result = configure(recipe)
+    def assertChain(self, recipe, chain, holding=None):
+        """The recipe configures, into exactly this chain of actions (holding: {arm name: object type} beforehand)"""
+        result = configure(recipe, holding)
         self.assertNotEqual(HANG, result, "configuring {} did not finish".format(recipe))
         self.assertTrue(result["succeeded"], "{} did not configure: {}".format(recipe, result))
         self.assertEqual(chain, result["chain"], recipe)
@@ -236,17 +245,81 @@ class TestCategories(RecipeTestCase):
         self.assertEqual("", result["missing_field"])
 
 
-class TestKnownBugs(RecipeTestCase):
-    """Known bugs of today's actions; each test states the wanted behaviour"""
+BANANA = {"type": "banana"}
 
-    @unittest.expectedFailure
+
+class TestHeldObjects(RecipeTestCase):
+    """
+    What the arms hold is known while a task is set up (3d): it starts from the robot's arms, pick-up adds to it,
+    place and hand-over remove from it, other steps pass it on. The mock robot has two grasping arms.
+    """
+
+    def assertRefused(self, recipe, reason, holding=None):
+        """The recipe does not configure, for this reason, and HERO does not move (no action is set up)"""
+        result = configure(recipe, holding)
+        self.assertNotEqual(HANG, result, "configuring {} did not finish".format(recipe))
+        self.assertFalse(result["succeeded"], recipe)
+        self.assertEqual(reason, result["reason"], result)
+        return result
+
+    def test_an_object_held_before_the_task_has_a_locked_arm_as_place_needs(self):
+        # place's state machine refuses an arm designator that cannot be locked (found in simulation)
+        from robocup_knowledge import knowledge_loader
+        from robot_smach_states.util.designators import LockingDesignator
+        from action_server.actions.util.carrying import held_by_robot
+        robot = get_robot("mockbot")
+        _hold(robot, {"leftArm": "coke"})
+        [entry] = held_by_robot(robot, knowledge_loader.load_knowledge("common"))
+        self.assertIsInstance(entry["arm-designator"], LockingDesignator)
+        self.assertTrue(entry["arm-designator"]._locked)
+        self.assertEqual(("coke", "drink"), (entry["object"]["type"], entry["object"]["category"]))
+
     def test_an_explicit_drive_keeps_the_held_object(self):
-        # Today: a step only inherits the context of the step before it, so after a navigate-to step HERO forgets what
-        # it holds and asks "What would you like me to pick up?"
+        # Known issue #4: after a navigate-to step HERO forgot what it holds and asked what to pick up
         self.assertChain([{"action": "pick-up", "object": COKE, "source-location": at("dinner_table")},
                           {"action": "navigate-to", "target-location": at("cabinet")},
                           {"action": "place", "object": IT, "target-location": at("cabinet")}],
                          ["Find", "PickUp", "NavigateTo", "Place"])
+
+    def test_placing_what_is_already_held_needs_no_fetch(self):
+        self.assertChain([{"action": "place", "object": COKE, "target-location": at("cabinet")}],
+                         ["NavigateTo", "Place"], holding={"leftArm": "coke"})
+        self.assertChain([{"action": "place", "object": DRINK, "target-location": at("cabinet")}],
+                         ["NavigateTo", "Place"], holding={"leftArm": "coke"})
+        self.assertChain([{"action": "place", "object": IT, "target-location": at("cabinet")}],
+                         ["NavigateTo", "Place"], holding={"leftArm": "coke"})
+
+    def test_handing_over_what_is_already_held_needs_no_fetch(self):
+        result = configure([{"action": "hand-over", "object": COKE, "target-location": OPERATOR}],
+                           holding={"leftArm": "coke"})
+        self.assertTrue(result["succeeded"], result)
+        self.assertNotIn("PickUp", result["chain"])
+        self.assertEqual("HandOver", result["chain"][-1])
+
+    def test_picking_up_what_is_already_held_grasps_nothing_new(self):
+        self.assertChain([{"action": "pick-up", "object": COKE, "source-location": at("dinner_table")}],
+                         ["PickUp"], holding={"leftArm": "coke"})
+
+    def test_a_free_arm_picks_up_the_next_object(self):
+        self.assertChain([{"action": "pick-up", "object": APPLE, "source-location": at("dinner_table")}],
+                         ["Find", "PickUp"], holding={"leftArm": "coke"})
+
+    def test_with_every_arm_full_a_pick_up_is_refused_before_moving(self):
+        # Known issue #2: HERO drove off and inspected, and only failed at the grasp
+        result = self.assertRefused([{"action": "pick-up", "object": BANANA, "source-location": at("dinner_table")}],
+                                    "gripper_full", holding={"leftArm": "coke", "rightArm": "apple"})
+        self.assertEqual([], result["chain"])
+
+    def test_planned_pick_ups_fill_the_arms_too(self):
+        self.assertRefused([{"action": "pick-up", "object": COKE, "source-location": at("dinner_table")},
+                            {"action": "pick-up", "object": APPLE, "source-location": at("dinner_table")},
+                            {"action": "pick-up", "object": BANANA, "source-location": at("dinner_table")}],
+                           "gripper_full")
+
+    def test_placing_frees_an_arm_for_the_next_pick_up(self):
+        self.assertChain([{"action": "place", "object": COKE, "target-location": at("cabinet")},
+                          {"action": "pick-up", "object": BANANA, "source-location": at("dinner_table")}],
+                         ["NavigateTo", "Place", "Find", "PickUp"], holding={"leftArm": "coke", "rightArm": "apple"})
 
 
 class TestPeopleAndPlaces(RecipeTestCase):

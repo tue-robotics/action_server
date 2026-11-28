@@ -1,6 +1,8 @@
 import rospy
+from robocup_knowledge import load_knowledge
 
 from .action_factory import ActionFactory
+from .actions.util.carrying import HELD, held_by_robot
 from .actions.action import ActionResult, ConfigurationData, ConfigurationResult
 from .outcomes import CANCELLED
 
@@ -30,6 +32,10 @@ class TaskManager(object):
         self.unconfigured_action = None
         #: The action that ran last (its effects are checked after it), None before the first
         self.last_action = None
+        self._knowledge = load_knowledge('common')
+        #: What the arms hold while the task is set up: starts from the robot's arms, changes with every configured
+        #: step (Action.held_after_setup); every step gets it in its context as HELD
+        self._held = []
 
     def get_actions(self):
         return self._action_factory.get_action_names()
@@ -53,6 +59,7 @@ class TaskManager(object):
         # Try configuring the action until all of its preconditions are met
         prior_actions = 0
         while not preconditions_met:
+            configuration_data.context[HELD] = list(self._held)
             configuration_result = action.configure(self._robot, configuration_data)
 
             if configuration_result.required_context and prior_actions >= MAX_PRIOR_ACTIONS:
@@ -91,6 +98,7 @@ class TaskManager(object):
             else:
                 if configuration_result.succeeded:
                     action_list.append(action)
+                    self._held = action.held_after_setup(self._held)
                     rospy.loginfo("Configuration succeeded!\n")
                 preconditions_met = True
 
@@ -100,6 +108,7 @@ class TaskManager(object):
     def set_up_state_machine(self, recipe):
         configuration_result = ConfigurationResult()
         self.unconfigured_action = None
+        self._held = held_by_robot(self._robot, self._knowledge)
 
         i = 0
 

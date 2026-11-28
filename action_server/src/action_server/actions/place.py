@@ -10,7 +10,7 @@ from .action import Action, ConfigurationData
 from ..facts import Fact, arm_name_of
 from ..outcomes import PLACE_FAILED, entity_ref
 from .entity_description import resolve_entity_description
-from .util.carrying import holds_wanted_object, object_to_fetch, reached, REFERENCE
+from .util.carrying import object_to_fetch, object_to_let_go, reached, released, REFERENCE
 
 
 class Place(Action):
@@ -26,6 +26,8 @@ class Place(Action):
 
     def __init__(self):
         Action.__init__(self)
+        #: The HELD entry this step lets go of (set up when the step is configured), else None
+        self._released = None
 
         self._required_field_prompts = {'target-location': " Where should I leave the object? "}
 
@@ -85,7 +87,9 @@ class Place(Action):
 
         # We already got the object if a previous action passed an arm and an object that fits what this step asks
         # for (see hand_over.py), or if an arm holds an object of the requested type.
-        got_object_in_task = holds_wanted_object(self.context, self.semantics.object, self._knowledge)
+        # (or an arm holds one since before the task, or after an earlier step of it: context HELD, 3d)
+        got_object_in_task, self._released = object_to_let_go(self.context, config.context, self.semantics.object,
+                                                               self._knowledge)
 
         object_in_gripper = False
         wanted_type = self.semantics.object.type if self.semantics.object else None
@@ -125,6 +129,10 @@ class Place(Action):
 
         self._config_result.succeeded = True
         return
+
+    def held_after_setup(self, held):
+        """After a place the arm no longer holds what it let go of"""
+        return released(held, self._released)
 
     def _start(self):
         # We either got an arm, or we know which arm to place with

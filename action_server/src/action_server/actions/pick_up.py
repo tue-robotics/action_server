@@ -6,7 +6,8 @@ from robot_smach_states.util.designators import UnoccupiedArmDesignator
 from robot_smach_states.util.entity_descriptions import description_satisfies
 from .action import Action, ConfigurationData
 from ..facts import Fact, arm_name_of
-from ..outcomes import GRASP_FAILED, NOT_FOUND, entity_ref
+from ..outcomes import GRASP_FAILED, GRIPPER_FULL, NOT_FOUND, entity_ref
+from .util.carrying import HELD, grasping_arms, held_entry_fitting
 from .entity_description import resolve_entity_description
 
 
@@ -24,6 +25,10 @@ class PickUp(Action):
     def __init__(self):
         Action.__init__(self)
         self._required_skills = ['arms']
+        #: The HELD entry this step asks for when an arm holds it already (no grasp needed), else None
+        self._already_held = None
+        #: The HELD entry this step adds once it grasped (set up when the step is configured), else None
+        self._grasped = None
         self._required_field_prompts = {'object': " What would you like me to pick up? ",
                                         'source-location': " Where would you like me to pick that up? "}  # TODO: handle source location from context?
 
@@ -69,6 +74,23 @@ class PickUp(Action):
 
         semantics = PickUp._parse_semantics(config.semantics)
         context = PickUp._parse_context(config.context)
+        held = config.context.get(HELD, [])
+
+        # Already holding what this step asks for ("pick up the apple" while holding an apple): nothing to grasp
+        self._already_held = held_entry_fitting(config.context, semantics.object, self._knowledge, it_is_held=False)
+        if self._already_held is not None:
+            self._config_result.context['object'] = self._already_held['object']
+            self._config_result.context['arm-designator'] = self._already_held['arm-designator']
+            self._config_result.succeeded = True
+            return
+
+        # Every arm that can grasp already holds something (now, or after earlier steps of this task): refuse before
+        # driving anywhere; what to do with the held objects is for the planner or the user to decide
+        if len(held) >= len(grasping_arms(self._robot)):
+            # The report adds what the arms hold ("I am holding the apple.")
+            self._config_result.reason = GRIPPER_FULL
+            self._config_result.message = " My gripper is full. "
+            return
 
         # Check if a previous action had us find the object already: a find of {'type': 'coke'} provides what a
         # pick-up of {'type': 'coke'} or {'category': 'drink'} asks for; a find of {'category': 'drink'} provides a
@@ -104,8 +126,22 @@ class PickUp(Action):
 
         self._config_result.context['arm-designator'] = arm_des
         self._config_result.succeeded = True
+        self._grasped = {"arm-designator": arm_des, "object": config.context['object']}
+
+    def held_after_setup(self, held):
+        """After a pick-up the arm holds what it grasped; an object it already held stays as it is"""
+        if self._already_held is not None or self._grasped is None:
+            return list(held)
+        return list(held) + [self._grasped]
 
     def _start(self):
+        if self._already_held is not None:
+            entity = self._already_held["object"]["designator"].resolve()
+            self._execute_result.succeeded = True
+            self._execute_result.message = " I already hold the {}. ".format(
+                self._already_held["object"].get("type") or "object")
+            self._execute_result.entities = [entity_ref(entity)]
+            return
         fsm_result = self._fsm.execute()
         entity = self._config_result.context['object']['designator'].resolve()
 

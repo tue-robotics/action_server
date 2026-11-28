@@ -39,6 +39,8 @@ class ConfigurationResult(object):
         self.missing_field = ""
         self.missing_skill = None
         self.message = ""
+        #: Why the action cannot be set up when it is not a missing field (outcomes.REASONS); empty means not_possible
+        self.reason = ""
 
     def __repr__(self):
         return "ConfigurationResult(succeeded={}, context={}, required_context={}, missing_field={}, " \
@@ -185,6 +187,19 @@ class Action(object):
         """Ask a smach state machine to stop if it runs (state machines that were not set up are None)"""
         if state_machine is not None and state_machine.is_running():  # a method of smach containers
             state_machine.request_preempt()
+
+    def held_after_setup(self, held):
+        """
+        What the arms hold after this step, as far as setting up the task can tell (the context entry HELD, see
+        actions/util/carrying.py): pick-up adds what it grasps, place and hand-over remove what they let go of, every
+        other action leaves it as it is (this default).
+
+        Example: held [] and a pick-up of the apple -> [{"arm-designator": <arm>, "object": {... "type": "apple"}}]
+
+        :param held: list of HELD entries before this step
+        :return: list of HELD entries after it
+        """
+        return list(held)
 
     def effects(self):
         """

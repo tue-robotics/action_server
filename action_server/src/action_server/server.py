@@ -217,7 +217,8 @@ class Server(object):
                 if not configuration_result.missing_field:
                     # A step that cannot be set up: no step runs, the outcome says which one and why
                     self._result.outcomes.append(failed_outcome(
-                        self._task_manager.unconfigured_action or "", NOT_POSSIBLE,
+                        self._task_manager.unconfigured_action or "",
+                        getattr(configuration_result, "reason", "") or NOT_POSSIBLE,
                         self._result.log_messages[-1]))
                 self._finish()
                 self._task_manager.clear()

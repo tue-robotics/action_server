@@ -2,9 +2,12 @@ import rospy
 
 from .action import Action, ConfigurationData
 from ..facts import Fact, arm_name_of
+
+#: Seconds an arm without a hand-over detector holds the object out before letting go
+WAIT_WITHOUT_HANDOVER_DETECTOR = 5.0
 from ..outcomes import CANCELLED, NOT_POSSIBLE, entity_ref
 from .entity_description import resolve_entity_description
-from .util.carrying import holds_wanted_object, object_to_fetch, reached, REFERENCE
+from .util.carrying import object_to_fetch, object_to_let_go, reached, released, REFERENCE
 
 
 class HandOver(Action):
@@ -19,6 +22,8 @@ class HandOver(Action):
 
     def __init__(self):
         Action.__init__(self)
+        #: The HELD entry this step lets go of (set up when the step is configured), else None
+        self._released = None
         self._required_field_prompts = {'target-location': " Who would you like me to hand the object? ",
                                         'object': " What would you like me to hand over? "}
         self._required_skills = ['base']
@@ -72,7 +77,9 @@ class HandOver(Action):
         # We already got the object if a previous action passed an arm and an object that fits what this step asks
         # for: a pick-up of {'type': 'coke'} provides {'category': 'drink'}, a pick-up of {'category': 'drink'} does
         # not provide {'type': 'coke'} or {'category': 'food'}, and "it" is whatever was picked up.
-        got_object = holds_wanted_object(self.context, self.semantics.object, self._knowledge)
+        # (or an arm holds one since before the task, or after an earlier step of it: context HELD, 3d)
+        got_object, self._released = object_to_let_go(self.context, config.context, self.semantics.object,
+                                                      self._knowledge)
         # If precondition not met, request prior action from the task manager
         if not got_object:
             # Request pick_up action
@@ -119,8 +126,11 @@ class HandOver(Action):
         """
         Hand the held object to the person in front of HERO, and empty the gripper.
 
+        Works on any arm: one without the 'handover_to_human' pose hands over where it is, one without a hand-over
+        detector holds the object out for WAIT_WITHOUT_HANDOVER_DETECTOR seconds and then lets go.
+
         :return: True if the person pulled at the object (felt by the gripper), False if nobody did within three tries
-            of 10 s and HERO let go of it anyway
+            of 10 s, or the arm cannot feel it, and HERO let go of it anyway
         """
         # TODO: Move this code to the handover smach state
         arm = self.context.arm_designator.resolve()
@@ -129,13 +139,18 @@ class HandOver(Action):
         # Remember what the arm holds, before the hand-over empties it
         self._held_name = getattr(getattr(arm, "occupied_by", None), "etype", None) if arm else None
         self._robot.speech.speak("I will hand over the {} now".format(self._object_name()))
-        arm.send_joint_goal('handover_to_human')
-        arm.wait_for_motion_done()
+        if arm.has_joint_goal('handover_to_human'):
+            arm.send_joint_goal('handover_to_human')
+            arm.wait_for_motion_done()
 
         self._robot.speech.speak("Please take it from my gripper.", block=False)
 
         attempt = 0
-        taken = arm.handover_to_human(timeout=10)
+        if "handover_detector" in getattr(arm._arm, "parts", {}):
+            taken = arm.handover_to_human(timeout=10)
+        else:  # an arm that cannot feel the person take it
+            rospy.sleep(WAIT_WITHOUT_HANDOVER_DETECTOR)
+            taken, attempt = False, 2
         while not taken and attempt < 2 and not self._preempt_requested:
             self._robot.speech.speak("Please take it from my gripper.", block=False)
             attempt += 1
@@ -158,6 +173,10 @@ class HandOver(Action):
 
         arm.occupied_by = None
         return taken
+
+    def held_after_setup(self, held):
+        """After a hand-over the arm no longer holds what it let go of"""
+        return released(held, self._released)
 
     def _start(self):
         # Handover

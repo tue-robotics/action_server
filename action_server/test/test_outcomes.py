@@ -167,14 +167,27 @@ class TestActionReasons(unittest.TestCase):
                 mock.patch.object(place.robot_smach_states.util.designators, "EdEntityDesignator"):
             self.assertFailed(outcomes.PLACE_FAILED, self._run(action))
 
-    def _hand_over(self, taken):
+    def _hand_over(self, taken, arm_parts=("handover_detector",), has_pose=True):
         action = hand_over.HandOver()
-        arm = mock.Mock(occupied_by=APPLE)
+        arm = mock.Mock(occupied_by=APPLE, _arm=SimpleNamespace(parts={part: object() for part in arm_parts}))
         arm.handover_to_human.return_value = taken
+        arm.has_joint_goal.return_value = has_pose
+        self.hand_over_arm = arm
         action.semantics = SimpleNamespace(object=None, source_location=None,
                                            target_location=SimpleNamespace(id="operator"))
         action.context = SimpleNamespace(object=None, arm_designator=mock.Mock(resolve=mock.Mock(return_value=arm)))
         return self._run(action)
+
+    def test_an_arm_without_hand_over_detector_or_pose_lets_go_after_a_wait(self):
+        # another robot's arm (3d, Q5): it cannot feel the person take the object, and has no hand-over pose
+        with mock.patch.object(hand_over, "WAIT_WITHOUT_HANDOVER_DETECTOR", 0.0), \
+                mock.patch.object(hand_over.rospy, "sleep") as sleep:
+            result = self._hand_over(taken=True, arm_parts=(), has_pose=False)
+        self.assertTrue(result.succeeded)
+        self.assertIn("Nobody took it", result.message)  # nothing could feel it
+        self.hand_over_arm.handover_to_human.assert_not_called()
+        self.hand_over_arm.send_joint_goal.assert_not_called()
+        sleep.assert_called_once()
 
     def test_hand_over_succeeds_when_the_gripper_is_empty_and_says_when_nobody_took_it(self):
         result = self._hand_over(taken=False)  # always so in simulation: nobody pulls at the object
@@ -315,6 +328,17 @@ class TestServer(unittest.TestCase):
         result = self._result(server, "set_aborted")
         self.assertEqual(TaskResult.RESULT_TASK_CONFIGURATION_FAILED, result.result)
         self.assertEqual([("fly", outcomes.NOT_POSSIBLE)], [(o.action, o.reason) for o in result.outcomes])
+
+    def test_a_step_refused_at_set_up_keeps_its_reason(self, *_):
+        configuration = ConfigurationResult()
+        configuration.message = " My gripper is full. "
+        configuration.reason = outcomes.GRIPPER_FULL
+        server = self._server(FakeTaskManager([], configuration, unconfigured_action="pick-up"))
+        server._add_action_cb(self.GOAL)
+        result = self._result(server, "set_aborted")
+        self.assertEqual([("pick-up", outcomes.GRIPPER_FULL)], [(o.action, o.reason) for o in result.outcomes])
+        held = [Holding(arm="left", entity=EntityRef(id="coke-1", type="coke"))]
+        self.assertEqual("My gripper is full. I am holding the coke.", outcomes.report(result.outcomes, held))
 
     def test_missing_information_is_a_question_not_an_outcome(self, *_):
         configuration = ConfigurationResult()

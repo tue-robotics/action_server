@@ -142,6 +142,8 @@ class TestDeclaredEffects(unittest.TestCase):
         action._robot._arms = self.robot._arms
         self.public_arm.occupied_by = APPLE
         self.public_arm.handover_to_human = mock.Mock(return_value=True)
+        self.public_arm.has_joint_goal = mock.Mock(return_value=True)
+        self.public_arm._arm.parts = {"handover_detector": object()}
         for method in ("send_joint_goal", "wait_for_motion_done", "send_gripper_goal", "reset"):
             setattr(self.public_arm, method, mock.Mock())
         action.semantics = SimpleNamespace(object=None, source_location=None,
