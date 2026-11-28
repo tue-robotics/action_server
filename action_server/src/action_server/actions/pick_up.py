@@ -5,6 +5,7 @@ from robot_smach_states.manipulation import Grab
 from robot_smach_states.util.designators import UnoccupiedArmDesignator
 from robot_smach_states.util.entity_descriptions import description_satisfies
 from .action import Action, ConfigurationData
+from ..outcomes import GRASP_FAILED, NOT_FOUND, entity_ref
 from .entity_description import resolve_entity_description
 
 
@@ -103,22 +104,21 @@ class PickUp(Action):
 
     def _start(self):
         fsm_result = self._fsm.execute()
+        entity = self._config_result.context['object']['designator'].resolve()
 
+        if not entity:
+            # Nothing that fits was there to grab, whatever the grab says
+            self._execute_result.fail(NOT_FOUND)
+            self._execute_result.message += " I could not pick anything up. "
+            return
+
+        self._execute_result.entities = [entity_ref(entity)]
         if fsm_result == "done":
             self._execute_result.succeeded = True
-            if not self._config_result.context['object']['designator'].resolve():
-                self._execute_result.message += " I could not pick anything up. ". \
-                    format(self._config_result.context)
-            else:
-                self._execute_result.message += " I picked up the {}. ". \
-                    format(self._config_result.context['object']['designator'].resolve().etype)
+            self._execute_result.message += " I picked up the {}. ".format(entity.etype)
         else:
-            if not self._config_result.context['object']['designator'].resolve():
-                self._execute_result.message += " I could not pick anything up. ". \
-                    format(self._config_result.context)
-            else:
-                self._execute_result.message += " I could not pick up the {}. ". \
-                    format(self._config_result.context['object']['designator'].resolve().etype)
+            self._execute_result.fail(GRASP_FAILED)
+            self._execute_result.message += " I could not pick up the {}. ".format(entity.etype)
 
     def _cancel(self):
         if self._fsm.is_running:

@@ -4,6 +4,7 @@ from robot_smach_states.navigation import NavigateToSymbolic, NavigateToWaypoint
 from robot_smach_states.util.designators import EntityByIdDesignator
 from .action import Action, ConfigurationData
 from .entity_description import resolve_entity_description
+from ..outcomes import UNREACHABLE
 
 
 class NavigateTo(Action):
@@ -159,11 +160,10 @@ class NavigateTo(Action):
             self._execute_result.message = " I successfully navigated."
             self._robot.speech.speak("I arrived!")
         elif result == 'unreachable':
-            # self._execute_result.message = " I was unable to get to the {} because my path was blocked. ".\
-            # format(self._goal_name)
+            self._execute_result.fail(UNREACHABLE, " I could not get there. ")
             self._robot.speech.speak("Oops, it seems that I can't get there right now.")
         else:
-            self._execute_result.message = " I don't know why, but I couldn't find the place I should go. "
+            self._execute_result.fail(UNREACHABLE, " I don't know why, but I couldn't find the place I should go. ")
             self._robot.speech.speak("I don't know why, but I couldn't find the place I should go.")
 
     def _cancel(self):

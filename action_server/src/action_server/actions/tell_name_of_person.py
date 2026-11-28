@@ -4,6 +4,7 @@ import hmi
 from robocup_knowledge import load_knowledge
 from .action import Action, ConfigurationData
 from .entity_description import resolve_entity_description
+from ..outcomes import NO_ANSWER
 
 
 class TellNameOfPerson(Action):
@@ -102,6 +103,9 @@ class TellNameOfPerson(Action):
                     self._robot.speech.speak("Sorry, I was unable to understand you again. I'll just name you Max. ")
                     self._execute_result.message = " I did not understand the answer. "
                 tries += 1
+
+        # Three tries without an answer it understood (or stopped)
+        self._execute_result.fail(NO_ANSWER)
 
     def _cancel(self):
         self._preempt_requested = True

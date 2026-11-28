@@ -8,6 +8,7 @@ from robot_smach_states.navigation import Find as StatesFind, NavigateToWaypoint
 from robot_smach_states.util.designators import EdEntityDesignator, VariableDesignator
 from robot_smach_states.util.entity_descriptions import UNCHECKABLE_PERSON_ATTRIBUTES
 from .action import Action, ConfigurationData
+from ..outcomes import NOT_FOUND, UNREACHABLE, entity_ref
 from .entity_description import resolve_entity_description
 
 
@@ -252,8 +253,11 @@ class Find(Action):
                     self._robot.speech.speak("Hey, I found a {}!".format(self._found_name()))
                     self._execute_result.message = " I found a {} ".format(self._found_name())
                 self._execute_result.succeeded = True
+                self._execute_result.reason = ""  # an earlier place of the search may have failed
+                self._execute_result.entities = [entity_ref(self._found_entity_designator.resolve())]
                 return
             elif res == 'not_found':
+                self._execute_result.fail(NOT_FOUND)  # the message follows below
                 if self._semantics.object.type == "person":
                     self._robot.speech.speak(" I don't see anyone here. ")
                 else:
@@ -267,6 +271,8 @@ class Find(Action):
                     self._semantics.source_location.id
                 )
             else:
+                # The search did not get to look: mostly the drive there failed
+                self._execute_result.fail(UNREACHABLE)
                 self._robot.speech.speak(" I'm unable to inspect the {} ".format(self._semantics.source_location.id))
                 self._execute_result.message = " I was unable to inspect the {} to find {}. ".format(
                     self._semantics.source_location.id,

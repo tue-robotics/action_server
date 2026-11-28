@@ -51,12 +51,23 @@ class ActionResult(object):
     The ActionResult class defines the data structure that is returned by the run() methods of actions.
     """
 
-    def __init__(self, succeeded=False, message=""):
+    def __init__(self, succeeded=False, message="", reason=""):
         self.succeeded = succeeded
         self.message = message
+        #: Why the action did not succeed, one of action_server.outcomes.REASONS; empty when it succeeded
+        self.reason = reason
+        #: The entities the action found or handled (action_server_msgs/EntityRef, see outcomes.entity_ref)
+        self.entities = []
+
+    def fail(self, reason, message=None):
+        """Mark the action as failed for a reason (outcomes.REASONS), with a message for the user if given"""
+        self.succeeded = False
+        self.reason = reason
+        if message is not None:
+            self.message = message
 
     def __repr__(self):
-        return "ActionResult(succeeded=%s, message=%s)" % (self.succeeded, self.message)
+        return "ActionResult(succeeded=%s, reason=%s, message=%s)" % (self.succeeded, self.reason, self.message)
 
 
 class Action(object):

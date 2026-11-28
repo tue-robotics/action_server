@@ -5,6 +5,7 @@ import rospy
 import robot_smach_states
 from .action import Action, ConfigurationData
 from .util import entities_from_description
+from ..outcomes import NOT_POSSIBLE, UNREACHABLE, entity_ref
 
 
 class Inspect(Action):
@@ -30,7 +31,8 @@ class Inspect(Action):
     def _start(self):
         (entities, error_msg) = entities_from_description(self._entity_description, self._robot)
         if not entities:
-            return error_msg
+            self._execute_result.fail(NOT_POSSIBLE, error_msg)
+            return
 
         entity = entities[0]
 
@@ -44,11 +46,18 @@ class Inspect(Action):
                                                                self._robot, uuid=entity.uuid),
                                                            navigation_area=area)
 
-        self._thread = threading.Thread(name='inspect', target=self._fsm.execute)
+        self._execute_result.entities = [entity_ref(entity)]
+        results = []
+        self._thread = threading.Thread(name='inspect', target=lambda: results.append(self._fsm.execute()))
         self._thread.start()
 
         self._thread.join()
+        if results != ['done']:
+            # Inspect fails when it cannot get to the entity; an empty table is a success
+            self._execute_result.fail(UNREACHABLE, " I could not inspect the {}. ".format(entity.uuid))
+            return
         self._execute_result.succeeded = True
+        self._execute_result.message = " I inspected the {}. ".format(entity.uuid)
 
     def _cancel(self):
         if self._fsm.is_running:

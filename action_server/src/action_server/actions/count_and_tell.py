@@ -4,6 +4,7 @@ import robot_smach_states.util.designators as ds
 from robot_smach_states.count_objects_on_location import InspectAndCount
 from .action import Action, ConfigurationData
 from .entity_description import resolve_entity_description
+from ..outcomes import NOT_FOUND
 
 
 class CountAndTell(Action):
@@ -56,8 +57,7 @@ class CountAndTell(Action):
     def _start(self):
         res = self._count_state_machine.execute()
         if res == 'Aborted':
-            self._execute_result.succeeded = False
-            self._execute_result.message = "I failed to count the objects."
+            self._execute_result.fail(NOT_FOUND, "I failed to count the objects.")
             return
 
         self._execute_result.succeeded = True

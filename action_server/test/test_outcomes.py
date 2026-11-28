@@ -1,0 +1,317 @@
+"""
+Outcomes of the steps of a task (increment 3a of LLM_PLANNING_DISCUSSION.md 5d in tue_robocup challenge_gpsr/doc).
+
+- Every action the planner uses says why it failed, with a reason from the closed list, and stops claiming success
+  when it failed (place, hand-over, guide, inspect did).
+- The action server records an outcome per step, a crash, a step that cannot be set up, and what the arms hold.
+- The client maps every result of the message, and builds the report the robot says from the outcomes.
+
+The actions run with their state machines and the robot replaced by mocks: no robot, no roscore.
+"""
+import os
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+os.environ.setdefault("ROBOT_ENV", "impuls")
+
+import hmi  # noqa: E402
+from action_server_msgs.msg import EntityRef, Holding, StepOutcome, TaskResult  # noqa: E402
+
+from action_server import outcomes  # noqa: E402
+from action_server.actions.action import ActionResult, ConfigurationResult  # noqa: E402
+from action_server.actions import (answer_question, count_and_tell, find, follow, guide, hand_over,  # noqa: E402
+                                   inspect_action, navigate_to, pick_up, place, tell_name_of_person)
+from action_server.client import TaskOutcome, task_outcome_from_result  # noqa: E402
+
+APPLE = SimpleNamespace(uuid="apple-3", etype="apple")
+
+
+def _machine(result):
+    return mock.Mock(execute=mock.Mock(return_value=result))
+
+
+class TestReasons(unittest.TestCase):
+    def test_the_reasons_are_the_closed_list_of_the_message(self):
+        in_message = {v for k, v in vars(StepOutcome).items() if k.startswith("REASON_")}
+        self.assertEqual(in_message, set(outcomes.REASONS))
+        self.assertEqual(len(outcomes.REASONS), len(set(outcomes.REASONS)))
+        self.assertEqual(set(outcomes.REASONS), set(outcomes.REASON_SENTENCES))
+
+    def test_a_succeeded_step_has_no_reason_and_keeps_its_entities(self):
+        result = ActionResult(succeeded=True, message=" I found a apple ", reason="not_found")
+        result.entities = [outcomes.entity_ref(APPLE), outcomes.entity_ref(None)]
+        outcome = outcomes.step_outcome("find", result)
+        self.assertEqual(("find", True, "", "I found a apple"),
+                         (outcome.action, outcome.succeeded, outcome.reason, outcome.message))
+        self.assertEqual([("apple-3", "apple")], [(e.id, e.type) for e in outcome.entities])
+
+    def test_held_lists_the_arms_that_hold_something(self):
+        robot = SimpleNamespace(arms={"left": SimpleNamespace(occupied_by=APPLE),
+                                      "right": SimpleNamespace(occupied_by=None)})
+        self.assertEqual([("left", "apple-3", "apple")],
+                         [(h.arm, h.entity.id, h.entity.type) for h in outcomes.held_by(robot)])
+
+
+def _outcome(action, succeeded, reason="", message=""):
+    return StepOutcome(action=action, succeeded=succeeded, reason=reason, message=message)
+
+
+HOLDING_APPLE = [Holding(arm="left", entity=EntityRef(id="apple-3", type="apple"))]
+
+
+class TestReport(unittest.TestCase):
+    def test_success_says_what_the_steps_did(self):
+        self.assertEqual("I found a apple. I picked up the apple.", outcomes.report(
+            [_outcome("find", True, message=" I found a apple "),
+             _outcome("pick-up", True, message=" I picked up the apple. ")], HOLDING_APPLE))
+
+    def test_failure_says_what_was_done_what_failed_and_what_is_held(self):
+        self.assertEqual("I found a apple. I could not pick up the apple. I am not holding anything.", outcomes.report(
+            [_outcome("find", True, message="I found a apple"),
+             _outcome("pick-up", False, outcomes.GRASP_FAILED, "I could not pick up the apple.")], []))
+
+    def test_a_failure_without_a_message_is_told_by_its_reason(self):
+        self.assertEqual("I could not get there. I am holding the apple.", outcomes.report(
+            [_outcome("navigate-to", False, outcomes.UNREACHABLE)], HOLDING_APPLE))
+
+    def test_no_steps_no_report(self):
+        self.assertEqual("", outcomes.report([], []))
+
+
+class TestClient(unittest.TestCase):
+    def test_every_result_of_the_message_keeps_its_meaning(self):
+        for result in (TaskResult.RESULT_MISSING_INFORMATION, TaskResult.RESULT_TASK_CONFIGURATION_FAILED,
+                       TaskResult.RESULT_TASK_EXECUTION_FAILED, TaskResult.RESULT_SUCCEEDED,
+                       TaskResult.RESULT_UNKNOWN):
+            self.assertEqual(result, task_outcome_from_result(TaskResult(result=result)).result)
+        self.assertEqual(TaskOutcome.RESULT_UNKNOWN, task_outcome_from_result(TaskResult(result=42)).result)
+
+    def test_the_outcomes_reach_the_client_and_make_the_report(self):
+        result = TaskResult(result=TaskResult.RESULT_TASK_EXECUTION_FAILED, log_messages=[" I found a apple "],
+                            outcomes=[_outcome("find", False, outcomes.NOT_FOUND, "I couldn't find a apple")])
+        task_outcome = task_outcome_from_result(result)
+        self.assertEqual([outcomes.NOT_FOUND], [o.reason for o in task_outcome.outcomes])
+        self.assertEqual("I couldn't find a apple. I am not holding anything.", task_outcome.report)
+
+    def test_without_outcomes_the_report_is_the_messages(self):
+        self.assertEqual("I am here. Bye.", TaskOutcome(TaskOutcome.RESULT_SUCCEEDED, [" I am here. ", "Bye."]).report)
+
+
+class TestActionReasons(unittest.TestCase):
+    """What each action the planner uses reports when its state machine fails"""
+
+    def setUp(self):
+        self.robot = mock.MagicMock()
+
+    def _run(self, action):
+        action._robot = self.robot
+        action._start()
+        return action._execute_result
+
+    def assertFailed(self, reason, result):
+        self.assertEqual((False, reason), (result.succeeded, result.reason), result)
+
+    def test_find(self):
+        action = find.Find()
+        action._semantics = SimpleNamespace(object=SimpleNamespace(type="apple", id=None, category=None),
+                                            source_location=SimpleNamespace(id="dinner_table"))
+        action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=APPLE))
+        action._find_state_machines = [_machine("not_found")]
+        self.assertFailed(outcomes.NOT_FOUND, self._run(action))
+
+        action._execute_result = ActionResult()
+        action._find_state_machines = [_machine("failed")]  # it did not get to look
+        self.assertFailed(outcomes.UNREACHABLE, self._run(action))
+
+        action._execute_result = ActionResult()
+        action._find_state_machines = [_machine("found")]
+        result = self._run(action)
+        self.assertTrue(result.succeeded)
+        self.assertEqual(["apple-3"], [e.id for e in result.entities])
+
+    def _pick_up(self, machine_result, entity):
+        action = pick_up.PickUp()
+        action._fsm = _machine(machine_result)
+        action._config_result.context = {"object": {"designator": mock.Mock(resolve=mock.Mock(return_value=entity))}}
+        return self._run(action)
+
+    def test_pick_up(self):
+        self.assertFailed(outcomes.GRASP_FAILED, self._pick_up("failed", APPLE))
+        self.assertFailed(outcomes.NOT_FOUND, self._pick_up("failed", None))
+        self.assertFailed(outcomes.NOT_FOUND, self._pick_up("done", None))  # said success before
+        self.assertTrue(self._pick_up("done", APPLE).succeeded)
+
+    def test_place_no_longer_succeeds_when_it_failed(self):
+        action = place.Place()
+        arm = mock.Mock(occupied_by=APPLE)
+        action.semantics = SimpleNamespace(arm=None, object=SimpleNamespace(type="apple"))
+        action.context = SimpleNamespace(arm_designator=mock.Mock(resolve=mock.Mock(return_value=arm)),
+                                         location=SimpleNamespace(id="cabinet"))
+        with mock.patch.object(place, "PlaceSmachState", return_value=_machine("failed")), \
+                mock.patch.object(place.robot_smach_states.util.designators, "Designator",
+                                  return_value=mock.Mock(resolve=mock.Mock(return_value=APPLE))), \
+                mock.patch.object(place.robot_smach_states.util.designators, "EdEntityDesignator"):
+            self.assertFailed(outcomes.PLACE_FAILED, self._run(action))
+
+    def _hand_over(self, taken):
+        action = hand_over.HandOver()
+        arm = mock.Mock(occupied_by=APPLE)
+        arm.handover_to_human.return_value = taken
+        action.semantics = SimpleNamespace(object=None, source_location=None,
+                                           target_location=SimpleNamespace(id="operator"))
+        action.context = SimpleNamespace(object=None, arm_designator=mock.Mock(resolve=mock.Mock(return_value=arm)))
+        return self._run(action)
+
+    def test_hand_over_succeeds_when_the_gripper_is_empty_and_says_when_nobody_took_it(self):
+        result = self._hand_over(taken=False)  # always so in simulation: nobody pulls at the object
+        self.assertTrue(result.succeeded)
+        self.assertIn("Nobody took it", result.message)
+        self.assertEqual(["apple-3"], [e.id for e in result.entities])
+        self.assertNotIn("Nobody", self._hand_over(taken=True).message)
+
+    def test_guide(self):
+        action = guide.Guide()
+        action._semantics = SimpleNamespace(target_location=SimpleNamespace(id="kitchen"))
+        action._guide_state_machine = _machine("unreachable")
+        self.assertFailed(outcomes.UNREACHABLE, self._run(action))
+
+    def test_follow(self):
+        action = follow.Follow()
+        action._follow_sm = _machine("failed")
+        action._goal = None
+        action._target = SimpleNamespace(id="john")
+        self.assertFailed(outcomes.PERSON_LOST, self._run(action))
+
+    def test_navigate_to(self):
+        action = navigate_to.NavigateTo()
+        action._navigation_state_machine = _machine("unreachable")
+        self.assertFailed(outcomes.UNREACHABLE, self._run(action))
+        action._execute_result = ActionResult()
+        action._navigation_state_machine = _machine("goal_not_defined")
+        self.assertFailed(outcomes.UNREACHABLE, self._run(action))
+
+    def test_questions_without_an_answer(self):
+        self.robot.hmi.query.side_effect = hmi.TimeoutException("nothing heard")
+        action = answer_question.AnswerQuestion()
+        action._speech_data = SimpleNamespace(grammar="", grammar_target="T")
+        self.assertFailed(outcomes.NO_ANSWER, self._run(action))
+        action = tell_name_of_person.TellNameOfPerson()
+        action._grammar = ""
+        self.assertFailed(outcomes.NO_ANSWER, self._run(action))
+
+    def test_count_and_tell(self):
+        action = count_and_tell.CountAndTell()
+        action._count_state_machine = _machine("Aborted")
+        self.assertFailed(outcomes.NOT_FOUND, self._run(action))
+
+    def test_inspect(self):
+        action = inspect_action.Inspect()
+        action._entity_description = {"id": "cabinet"}
+        with mock.patch.object(inspect_action, "entities_from_description", return_value=([], " No cabinet. ")):
+            self.assertFailed(outcomes.NOT_POSSIBLE, self._run(action))
+
+        action._execute_result = ActionResult()
+        cabinet = mock.Mock(uuid="cabinet")
+        with mock.patch.object(inspect_action, "entities_from_description", return_value=([cabinet], "")), \
+                mock.patch.object(inspect_action.robot_smach_states.world_model, "Inspect",
+                                  return_value=_machine("failed")), \
+                mock.patch.object(inspect_action.robot_smach_states.util.designators, "EdEntityDesignator"):
+            self.assertFailed(outcomes.UNREACHABLE, self._run(action))
+
+
+class FakeTaskManager(object):
+    """Runs given action results in order; an exception in the list is raised by its step"""
+
+    def __init__(self, steps, configuration=None, unconfigured_action=None):
+        self._steps = list(steps)
+        self._configuration = configuration or ConfigurationResult(succeeded=True)
+        self.unconfigured_action = unconfigured_action
+
+    def set_up_state_machine(self, recipe):
+        return self._configuration
+
+    @property
+    def done(self):
+        return not self._steps
+
+    def get_next_action_name(self):
+        return self._steps[0][0]
+
+    def execute_next_action(self):
+        _, result = self._steps.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def clear(self):
+        self._steps = []
+
+    def request_preempt(self):
+        self.clear()
+
+
+@mock.patch("action_server.server.rospy.Service")
+@mock.patch("action_server.server.actionlib.SimpleActionServer")
+class TestServer(unittest.TestCase):
+    GOAL = SimpleNamespace(recipe='{"actions": [{"action": "find"}]}')
+
+    def _server(self, task_manager, held=None):
+        from action_server.server import Server
+        robot = SimpleNamespace(robot_name="hero", arms={"left": SimpleNamespace(occupied_by=held)})
+        server = Server(robot)
+        server._task_manager = task_manager
+        return server
+
+    def _result(self, server, how):
+        (result,), _ = getattr(server._action_server, how).call_args
+        return result
+
+    def test_every_step_that_ran_has_an_outcome_and_the_task_ends_at_the_failed_one(self, *_):
+        failed = ActionResult(message=" I could not pick up the apple. ", reason=outcomes.GRASP_FAILED)
+        server = self._server(FakeTaskManager([("Find", ActionResult(succeeded=True, message="I found a apple")),
+                                               ("PickUp", failed),
+                                               ("HandOver", ActionResult(succeeded=True))]))
+        server._add_action_cb(self.GOAL)
+        result = self._result(server, "set_aborted")
+        self.assertEqual(TaskResult.RESULT_TASK_EXECUTION_FAILED, result.result)
+        self.assertEqual([("find", True, ""), ("pick-up", False, outcomes.GRASP_FAILED)],
+                         [(o.action, o.succeeded, o.reason) for o in result.outcomes])
+        self.assertEqual([], result.held)
+
+    def test_a_task_that_succeeds_reports_what_the_robot_holds(self, *_):
+        server = self._server(FakeTaskManager([("PickUp", ActionResult(succeeded=True))]), held=APPLE)
+        server._add_action_cb(self.GOAL)
+        result = self._result(server, "set_succeeded")
+        self.assertEqual(TaskResult.RESULT_SUCCEEDED, result.result)
+        self.assertEqual([("left", "apple-3")], [(h.arm, h.entity.id) for h in result.held])
+
+    def test_a_crash_is_an_outcome(self, *_):
+        server = self._server(FakeTaskManager([("Place", RuntimeError("bug"))]))
+        with self.assertRaises(RuntimeError):
+            server._add_action_cb(self.GOAL)
+        result = self._result(server, "set_aborted")
+        self.assertEqual([("place", outcomes.CRASHED)], [(o.action, o.reason) for o in result.outcomes])
+
+    def test_a_step_that_cannot_be_set_up_is_not_possible(self, *_):
+        configuration = ConfigurationResult()
+        configuration.message = " I do not know how to fly. "
+        server = self._server(FakeTaskManager([], configuration, unconfigured_action="fly"))
+        server._add_action_cb(self.GOAL)
+        result = self._result(server, "set_aborted")
+        self.assertEqual(TaskResult.RESULT_TASK_CONFIGURATION_FAILED, result.result)
+        self.assertEqual([("fly", outcomes.NOT_POSSIBLE)], [(o.action, o.reason) for o in result.outcomes])
+
+    def test_missing_information_is_a_question_not_an_outcome(self, *_):
+        configuration = ConfigurationResult()
+        configuration.missing_field = "[0].object"
+        configuration.message = " What should I find? "
+        server = self._server(FakeTaskManager([], configuration))
+        server._add_action_cb(self.GOAL)
+        result = self._result(server, "set_aborted")
+        self.assertEqual(TaskResult.RESULT_MISSING_INFORMATION, result.result)
+        self.assertEqual([], result.outcomes)
+
+
+if __name__ == "__main__":
+    unittest.main()

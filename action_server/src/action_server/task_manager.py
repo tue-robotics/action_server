@@ -25,6 +25,8 @@ class TaskManager(object):
         self._action_sequence = []
         self.done = True
         self._active_action = None
+        #: The action of the recipe that could not be set up, e.g. "place" (None while every action could)
+        self.unconfigured_action = None
 
     def get_actions(self):
         return self._action_factory.get_action_names()
@@ -94,6 +96,7 @@ class TaskManager(object):
 
     def set_up_state_machine(self, recipe):
         configuration_result = ConfigurationResult()
+        self.unconfigured_action = None
 
         i = 0
 
@@ -104,6 +107,12 @@ class TaskManager(object):
                 return configuration_result
 
             # Set up the action
+            if action_name not in self._action_factory.get_action_names():
+                rospy.logerr("Unknown action '{}'".format(action_name))
+                configuration_result = ConfigurationResult()  # not the success of the action before it
+                configuration_result.message = " I do not know how to {}. ".format(action_name)
+                self.unconfigured_action = action_name
+                return configuration_result
             Action = self._action_factory.get_action(action_name)
             action = Action()
 
@@ -127,6 +136,7 @@ class TaskManager(object):
                 configuration_result.missing_field = "[{}].".format(i) + configuration_result.missing_field
                 return configuration_result
             else:
+                self.unconfigured_action = action_name
                 return configuration_result
             i += 1
 

@@ -24,6 +24,15 @@ uint8 result  # Result code as defined in the enum above
 # Messages to report to the user about the task planning/
 # execution are returned as feedback in a list of log messages
 string[] log_messages
+
+# What came of each step that ran, in order; the last one is the step that failed, if one did
+StepOutcome[] outcomes
+
+# What the robot holds when the task ends
+Holding[] held
 ---
 # Feedback
 string current_subtask
+
+# The outcome of the step that ended last (empty action before the first step ends)
+StepOutcome last_outcome

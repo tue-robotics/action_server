@@ -4,6 +4,7 @@ import robot_smach_states.util.designators as ds
 from robot_smach_states.navigation import NavigateToSymbolic
 from .action import Action, ConfigurationData
 from .entity_description import resolve_entity_description
+from ..outcomes import UNREACHABLE
 
 
 class Guide(Action):
@@ -96,9 +97,13 @@ class Guide(Action):
         self._robot.head.wait_for_motion_done()
         self._robot.speech.speak("Follow me if you want to live")
         self._robot.head.close()
-        self._guide_state_machine.execute()
+        result = self._guide_state_machine.execute()
+        if result != "arrived":
+            self._execute_result.fail(UNREACHABLE, " I could not get to the {}. ".format(
+                self._semantics.target_location.id))
+            return
         self._execute_result.succeeded = True
-        self._execute_result.message = "I guided "
+        self._execute_result.message = " I guided you to the {}. ".format(self._semantics.target_location.id)
 
     def _cancel(self):
         self._guide_state_machine.request_preempt()

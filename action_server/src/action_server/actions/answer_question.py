@@ -5,6 +5,7 @@ from robocup_knowledge import load_knowledge
 from robot_smach_states.human_interaction.answer_questions import answer
 from .action import Action
 from .entity_description import resolve_entity_description
+from ..outcomes import NO_ANSWER
 
 
 class AnswerQuestion(Action):
@@ -110,6 +111,9 @@ class AnswerQuestion(Action):
                         "Sorry, I was unable to understand any of your questions. I'll leave you puzzled by them. ")
                     self._execute_result.message = " I did not understand the question. "
                 tries += 1
+
+        # Three tries without an answer it understood (or stopped)
+        self._execute_result.fail(NO_ANSWER)
 
     def _cancel(self):
         self._preempt_requested = True

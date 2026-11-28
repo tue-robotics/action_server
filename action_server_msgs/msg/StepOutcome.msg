@@ -1,0 +1,23 @@
+# What came of one step of a task: whether it succeeded, the reason when it did not, and the entities it found or
+# handled (see challenge_gpsr/doc/GLOSSARY.md in tue_robocup: Outcome, Reason).
+# Like the result of a ROS action: a status plus a code from a fixed list (actionlib GoalStatus with the result codes of
+# move_base_flex or MoveIt), at the level of a task step. `cancelled` is actionlib's PREEMPTED, the others ABORTED.
+
+# Reasons a step did not succeed: a closed list, so that a planner can act on them
+string REASON_NOT_FOUND=not_found
+string REASON_UNREACHABLE=unreachable
+string REASON_GRASP_FAILED=grasp_failed
+string REASON_PLACE_FAILED=place_failed
+string REASON_GRIPPER_FULL=gripper_full
+string REASON_PERSON_LOST=person_lost
+string REASON_NO_ANSWER=no_answer
+string REASON_NOT_POSSIBLE=not_possible
+string REASON_TIMEOUT=timeout
+string REASON_CANCELLED=cancelled
+string REASON_CRASHED=crashed
+
+string action          # the action of the step, as in the recipe, e.g. "pick-up"
+bool succeeded
+string reason          # one of the reasons above; empty when the step succeeded
+EntityRef[] entities   # what the step found or handled, e.g. the apple it picked up
+string message         # what the robot says about this step, e.g. "I picked up the apple."

@@ -4,6 +4,7 @@ from robot_smach_states.navigation import FollowOperator, NavigateToSymbolic
 from robot_smach_states.util.designators import EdEntityDesignator
 from .action import Action, ConfigurationData
 from .entity_description import resolve_entity_description
+from ..outcomes import PERSON_LOST
 
 
 def navigate(robot, entity_description):
@@ -123,10 +124,12 @@ class Follow(Action):
         if not res == "stopped":
             if self._goal:
                 if not navigate(robot=self._robot, entity_description=self._goal):
+                    self._execute_result.fail(PERSON_LOST)
                     self._execute_result.message += " But I failed to follow {} to the {}. ".format(self._target.id,
                                                                                                     self._goal.id)
                     return
             else:
+                self._execute_result.fail(PERSON_LOST)
                 self._execute_result.message += " But I failed to follow {} ".format(self._target.id)
                 return
         self._robot.speech.speak("Thank you for guiding me.")

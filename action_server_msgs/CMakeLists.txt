@@ -12,6 +12,15 @@ find_package(catkin REQUIRED COMPONENTS
 #                                     ROS MESSAGES AND SERVICES
 # ------------------------------------------------------------------------------------------------
 
+add_message_files(
+   DIRECTORY
+   msg
+   FILES
+   EntityRef.msg
+   Holding.msg
+   StepOutcome.msg
+)
+
 add_service_files(
    DIRECTORY
    srv

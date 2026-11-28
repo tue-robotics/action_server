@@ -7,6 +7,7 @@ from robot_skills.arm.arms import GripperTypes, PublicArm
 from robot_smach_states.manipulation import Place as PlaceSmachState
 from robot_smach_states.util.designators import ArmDesignator
 from .action import Action, ConfigurationData
+from ..outcomes import PLACE_FAILED, entity_ref
 from .entity_description import resolve_entity_description
 from .util.carrying import holds_wanted_object, object_to_fetch, reached, REFERENCE
 
@@ -135,8 +136,7 @@ class Place(Action):
                                                          "required_gripper_types": [GripperTypes.GRASPING]})
 
         if not arm_designator:
-            self._execute_result.message = " I was unable to resolve which arm to place with."
-            self._execute_result.succeeded = False
+            self._execute_result.fail(PLACE_FAILED, " I was unable to resolve which arm to place with.")
             return
 
         item_to_place = robot_smach_states.util.designators.Designator(arm_designator.resolve().occupied_by,
@@ -149,13 +149,13 @@ class Place(Action):
                                       arm_designator,
                                       place_volume="on_top_of")
 
+        self._execute_result.entities = [entity_ref(item_to_place.resolve())]
         state_machine_result = self._place.execute()
         if state_machine_result == 'done':
             self._execute_result.message = " I placed successfully. "
             self._execute_result.succeeded = True
         else:
-            self._execute_result.message = " I failed to place. "
-            self._execute_result.succeeded = True
+            self._execute_result.fail(PLACE_FAILED, " I failed to place. ")
 
     def _cancel(self):
         if self._place.is_running:

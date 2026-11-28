@@ -6,19 +6,42 @@ import action_server_msgs.srv
 import actionlib
 import rospy
 
+from .outcomes import report
+
+_TaskResult = action_server_msgs.msg.TaskResult
+
 
 class TaskOutcome(object):
-    RESULT_MISSING_INFORMATION = 0
-    RESULT_TASK_EXECUTION_FAILED = 1
-    RESULT_UNKNOWN = 2
-    RESULT_SUCCEEDED = 3
+    """
+    The result of a task as the client sees it.
 
-    def __init__(self, result=RESULT_UNKNOWN, messages=None, missing_field=""):
+    :ivar result: one of the RESULT_ values, the same numbers as action_server_msgs/TaskResult
+    :ivar messages: what the actions said, one per step
+    :ivar outcomes: action_server_msgs/StepOutcome per step that ran (empty from an older server)
+    :ivar held: action_server_msgs/Holding per arm that holds something when the task ended
+    """
+    RESULT_MISSING_INFORMATION = _TaskResult.RESULT_MISSING_INFORMATION
+    RESULT_TASK_CONFIGURATION_FAILED = _TaskResult.RESULT_TASK_CONFIGURATION_FAILED
+    RESULT_TASK_EXECUTION_FAILED = _TaskResult.RESULT_TASK_EXECUTION_FAILED
+    RESULT_SUCCEEDED = _TaskResult.RESULT_SUCCEEDED
+    RESULT_UNKNOWN = _TaskResult.RESULT_UNKNOWN
+
+    def __init__(self, result=RESULT_UNKNOWN, messages=None, missing_field="", outcomes=None, held=None):
         if not messages:
             messages = []
         self.result = result
         self.missing_field = missing_field
         self.messages = messages
+        self.outcomes = list(outcomes or [])
+        self.held = list(held or [])
+
+    @property
+    def report(self):
+        """
+        What to tell the user about the task: built from the outcomes (see outcomes.report), or the messages of the
+        actions when there are no outcomes (an older server, or a task that could not be set up)
+        """
+        return report(self.outcomes, self.held) or " ".join(m.strip() for m in self.messages if m.strip())
 
     @property
     def succeeded(self):
@@ -30,9 +53,10 @@ class TaskOutcome(object):
             self.result = self.RESULT_SUCCEEDED
 
     def __repr__(self):
-        return "TaskOutcome(result={}, messages={}, missing_field='{}')".format(self.result,
-                                                                                self.messages,
-                                                                                self.missing_field)
+        return "TaskOutcome(result={}, messages={}, missing_field='{}', outcomes={}, held={})".format(
+            self.result, self.messages, self.missing_field,
+            [(o.action, o.succeeded, o.reason) for o in self.outcomes],
+            [(h.arm, h.entity.id) for h in self.held])
 
 
 def task_outcome_from_result(result):
@@ -42,27 +66,14 @@ def task_outcome_from_result(result):
     :param result: (action_server_msgs.msg.TaskResult) result input
     :return: (TaskOutcome) result output
     """
-    # Check result to return the correct outcome
-    if result.result == action_server_msgs.msg.TaskResult.RESULT_MISSING_INFORMATION:
-
-        to = TaskOutcome(TaskOutcome.RESULT_MISSING_INFORMATION,
-                         result.log_messages)
+    known = (TaskOutcome.RESULT_MISSING_INFORMATION, TaskOutcome.RESULT_TASK_CONFIGURATION_FAILED,
+             TaskOutcome.RESULT_TASK_EXECUTION_FAILED, TaskOutcome.RESULT_SUCCEEDED, TaskOutcome.RESULT_UNKNOWN)
+    to = TaskOutcome(result.result if result.result in known else TaskOutcome.RESULT_UNKNOWN,
+                     list(result.log_messages),
+                     outcomes=getattr(result, "outcomes", []), held=getattr(result, "held", []))
+    if to.result == TaskOutcome.RESULT_MISSING_INFORMATION:
         to.missing_field = result.missing_field
-        return to
-
-    elif result.result == action_server_msgs.msg.TaskResult.RESULT_TASK_EXECUTION_FAILED:
-        return TaskOutcome(TaskOutcome.RESULT_TASK_EXECUTION_FAILED,
-                           result.log_messages)
-
-    elif result.result == action_server_msgs.msg.TaskResult.RESULT_UNKNOWN:
-        return TaskOutcome(TaskOutcome.RESULT_UNKNOWN,
-                           result.log_messages)
-
-    elif result.result == action_server_msgs.msg.TaskResult.RESULT_SUCCEEDED:
-        return TaskOutcome(TaskOutcome.RESULT_SUCCEEDED,
-                           result.log_messages)
-
-    return TaskOutcome(messages=result.log_messages)
+    return to
 
 
 class Client(object):

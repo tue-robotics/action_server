@@ -1,6 +1,7 @@
 import rospy
 
 from .action import Action, ConfigurationData
+from ..outcomes import entity_ref
 from .entity_description import resolve_entity_description
 from .util.carrying import holds_wanted_object, object_to_fetch, reached, REFERENCE
 
@@ -112,8 +113,15 @@ class HandOver(Action):
         return "object"
 
     def _handover(self):
+        """
+        Hand the held object to the person in front of HERO, and empty the gripper.
+
+        :return: True if the person pulled at the object (felt by the gripper), False if nobody did within three tries
+            of 10 s and HERO let go of it anyway
+        """
         # TODO: Move this code to the handover smach state
         arm = self.context.arm_designator.resolve()
+        self._held_entity = getattr(arm, "occupied_by", None) if arm else None
         # Remember what the arm holds, before the hand-over empties it
         self._held_name = getattr(getattr(arm, "occupied_by", None), "etype", None) if arm else None
         self._robot.speech.speak("I will hand over the {} now".format(self._object_name()))
@@ -123,10 +131,11 @@ class HandOver(Action):
         self._robot.speech.speak("Please take it from my gripper.", block=False)
 
         attempt = 0
-
-        while not arm.handover_to_human(timeout=10) and attempt < 2:
+        taken = arm.handover_to_human(timeout=10)
+        while not taken and attempt < 2:
             self._robot.speech.speak("Please take it from my gripper.", block=False)
             attempt += 1
+            taken = arm.handover_to_human(timeout=10)
 
         self._robot.speech.speak("I will open my gripper now.", block=False)
 
@@ -138,11 +147,15 @@ class HandOver(Action):
         arm.wait_for_motion_done()
 
         arm.occupied_by = None
+        return taken
 
     def _start(self):
         # Handover
-        self._handover()
+        person_took_it = self._handover()
+        self._execute_result.entities = [entity_ref(self._held_entity)]
 
+        # A hand-over succeeds when the gripper is empty in front of the person (its effect: not holding the object).
+        # Whether the person pulled at it is only told: nobody does in simulation, and HERO lets go anyway.
         self._execute_result.succeeded = True
         if self.semantics.source_location:
             self._execute_result.message += " I brought a {} from {} to {}. ".format(self._object_name(),
@@ -151,6 +164,8 @@ class HandOver(Action):
         else:
             self._execute_result.message += " I brought a {} to {}. ".format(self._object_name(),
                                                                              self.semantics.target_location.id)
+        if not person_took_it:
+            self._execute_result.message += " Nobody took it from my gripper, so I let go of it. "
 
     def _cancel(self):
         pass
