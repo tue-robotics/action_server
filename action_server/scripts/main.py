@@ -24,6 +24,7 @@ if __name__ == "__main__":
 
     robot = get_robot(robot_name)
 
-    server = Server(robot)
+    # {action: seconds} replacing the default time limits of steps (action_server.step_limits)
+    server = Server(robot, step_time_limits=rospy.get_param('~step_time_limits', {}))
 
     rospy.spin()

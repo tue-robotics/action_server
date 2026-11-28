@@ -1,7 +1,8 @@
 import rospy
 
 from .action_factory import ActionFactory
-from .actions.action import ConfigurationData, ConfigurationResult
+from .actions.action import ActionResult, ConfigurationData, ConfigurationResult
+from .outcomes import CANCELLED
 
 """
 The TaskManager sets up a state machine according to a task recipe and executes it.
@@ -151,6 +152,9 @@ class TaskManager(object):
             return None
 
     def execute_next_action(self):
+        """Run the next action of the task; when the task was stopped meanwhile, there is none: a cancelled result"""
+        if not self._action_sequence:
+            return ActionResult(succeeded=False, reason=CANCELLED)
         self._active_action = self._action_sequence.pop(0)
         try:
             result = self._active_action.start()

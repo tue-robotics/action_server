@@ -60,8 +60,7 @@ class Inspect(Action):
         self._execute_result.message = " I inspected the {}. ".format(entity.uuid)
 
     def _cancel(self):
-        if self._fsm.is_running:
-            self._fsm.request_preempt()
+        self._preempt_if_running(getattr(self, "_fsm", None))
 
         # # Wait until canceled
         # self._thread.join()

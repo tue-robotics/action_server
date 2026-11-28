@@ -161,14 +161,14 @@ class NavigateTo(Action):
             self._robot.speech.speak("I arrived!")
         elif result == 'unreachable':
             self._execute_result.fail(UNREACHABLE, " I could not get there. ")
-            self._robot.speech.speak("Oops, it seems that I can't get there right now.")
+            if not self._preempt_requested:  # a stopped drive ends quietly: the robot says why it stopped later
+                self._robot.speech.speak("Oops, it seems that I can't get there right now.")
         else:
             self._execute_result.fail(UNREACHABLE, " I don't know why, but I couldn't find the place I should go. ")
             self._robot.speech.speak("I don't know why, but I couldn't find the place I should go.")
 
     def _cancel(self):
-        if self._navigation_state_machine.is_running:
-            self._navigation_state_machine.request_preempt()
+        self._preempt_if_running(self._navigation_state_machine)
 
 
 if __name__ == "__main__":

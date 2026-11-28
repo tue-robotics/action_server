@@ -158,8 +158,7 @@ class Place(Action):
             self._execute_result.fail(PLACE_FAILED, " I failed to place. ")
 
     def _cancel(self):
-        if self._place.is_running:
-            self._place.request_preempt()
+        self._preempt_if_running(getattr(self, "_place", None))
 
 
 if __name__ == "__main__":

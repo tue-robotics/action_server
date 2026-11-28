@@ -68,14 +68,19 @@ def entity_ref(entity):
 
 def held_by(robot):
     """
-    What the arms of the robot hold.
+    What the arms of the robot hold. Each arm keeps it in its gripper (`arm.gripper.occupied_by`): pick-up puts the
+    entity there, place and hand-over take it out.
+
+    Example: after picking up apple-3 with the left arm -> [Holding(arm="left", entity=EntityRef(id="apple-3",
+    type="apple"))]
 
     :param robot: robot_skills.Robot
     :return: list of Holding, one per arm that holds something
     """
     held = []
-    for name, arm in robot.arms.items():
-        entity = getattr(arm, "occupied_by", None)
+    # robot_skills lists all arms only in the private `_arms` (`arms` is deprecated, get_arm picks one arm)
+    for name, arm in robot._arms.items():
+        entity = getattr(getattr(arm, "gripper", None), "occupied_by", None)
         if entity is not None:
             held.append(Holding(arm=name, entity=entity_ref(entity)))
     return held
@@ -95,9 +100,20 @@ def step_outcome(action, result):
                        message=(result.message or "").strip())
 
 
-def failed_outcome(action, reason, message=""):
-    """An outcome of a step that failed for a reason found outside the action (set-up, crash, cancel, timeout)"""
-    return StepOutcome(action=action, succeeded=False, reason=reason, message=message.strip())
+def failed_outcome(action, reason, message="", entities=()):
+    """
+    An outcome of a step that failed for a reason found outside the action (set-up, crash, cancel, timeout).
+
+    Example: failed_outcome("navigate-to", TIMEOUT) -> StepOutcome(action="navigate-to", succeeded=False,
+    reason="timeout")
+
+    :param action: name of the action as in the recipe; empty when no step was running
+    :param reason: one of REASONS
+    :param message: what the robot says about it; empty to use REASON_SENTENCES
+    :param entities: EntityRef of what the step had found or handled
+    """
+    return StepOutcome(action=action, succeeded=False, reason=reason, message=message.strip(),
+                       entities=[e for e in entities if e is not None])
 
 
 def _as_sentence(text):

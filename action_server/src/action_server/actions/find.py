@@ -227,6 +227,8 @@ class Find(Action):
             self._robot.speech.speak("I cannot see the {} of people yet, so I will not look at that.".format(
                 " or ".join(a.replace("_", " ") for a in unchecked)))
         for fsm in self._find_state_machines:
+            if self._preempt_requested:
+                return
             res = fsm.execute()
 
             location = None
@@ -281,7 +283,9 @@ class Find(Action):
                 )
 
     def _cancel(self):
-        pass
+        for fsm in self._find_state_machines:
+            self._preempt_if_running(fsm)
+        self._preempt_if_running(getattr(self, "_navigation_state_machine", None))
 
 
 if __name__ == "__main__":

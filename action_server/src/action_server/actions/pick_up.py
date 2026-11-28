@@ -121,8 +121,7 @@ class PickUp(Action):
             self._execute_result.message += " I could not pick up the {}. ".format(entity.etype)
 
     def _cancel(self):
-        if self._fsm.is_running:
-            self._fsm.request_preempt()
+        self._preempt_if_running(self._fsm)
 
 
 if __name__ == "__main__":

@@ -137,7 +137,9 @@ class Say(Action):
         self._execute_result.succeeded = True
 
     def _cancel(self):
-        pass
+        # Saying a sentence ends by itself within seconds; only the search for the person to say it to can be stopped
+        if self._find_action:
+            self._find_action.cancel()
 
 
 if __name__ == "__main__":

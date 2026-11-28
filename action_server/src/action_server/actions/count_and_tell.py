@@ -67,7 +67,7 @@ class CountAndTell(Action):
         self._robot.speech.speak(self._execute_result.message)
 
     def _cancel(self):
-        pass
+        self._preempt_if_running(getattr(self, "_count_state_machine", None))
 
 
 if __name__ == "__main__":

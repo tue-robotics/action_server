@@ -1,3 +1,6 @@
+import threading
+import time
+
 import yaml
 
 import action_server_msgs.msg
@@ -7,18 +10,44 @@ from action_server_msgs.srv import GetActions, GetActionsResponse
 
 from .action_factory import class_name_camelcase_to_dashes
 from .actions.action import ConfigurationResult
-from .outcomes import CRASHED, NOT_POSSIBLE, failed_outcome, held_by, step_outcome
+from .outcomes import CANCELLED, CRASHED, NOT_POSSIBLE, TIMEOUT, failed_outcome, held_by, step_outcome
+from .step_limits import STOP_GRACE_PERIOD, step_time_limit
 from .task_manager import TaskManager
+
+
+def robot_time():
+    """
+    The time steps are measured in, in seconds: ROS time when this runs in a ROS node (simulated time in simulation,
+    so a step gets as much robot time when the simulator runs slower than real time), else a monotonic wall clock.
+    """
+    if rospy.core.is_initialized():
+        return rospy.get_time()
+    return time.monotonic()
 
 
 class Server(object):
     """
     The Server wraps the TaskManager to expose a ROS actionlib interface.
+
+    It runs the steps of a task one by one and judges each. The outcome of a step is what its action returned, unless
+    the server stopped the step: when the client cancels the task (`cancelled`, reported as actionlib's PREEMPTED) or
+    when the step runs past its time limit (`timeout`, see step_limits), whatever the step returned then. A stopped
+    step that does not end within STOP_GRACE_PERIOD keeps running in the background: the server is then busy and
+    refuses new tasks until that step ends, so that two tasks never drive the robot at once.
     """
 
-    def __init__(self, robot):
+    def __init__(self, robot, step_time_limits=None):
+        """
+        :param robot: robot_skills.Robot
+        :param step_time_limits: {action: seconds} replacing default time limits (step_limits.STEP_TIME_LIMITS)
+        """
         self._robot = robot
         self._task_manager = TaskManager(self._robot)
+        self._step_time_limits = dict(step_time_limits or {})
+        #: Why the server stops the running task: CANCELLED or TIMEOUT; None while nobody stopped it
+        self._stop_reason = None
+        #: (action name, thread) of a stopped step that did not end; None when the server is free
+        self._busy_step = None
 
         # Set up actionlib interface for clients to give a task to the robot.
         self._action_name = "/" + self._robot.robot_name + "/action_server/task"
@@ -39,22 +68,96 @@ class Server(object):
         res.actions = self._task_manager.get_actions()
         return res
 
-    def _finish(self, succeeded=False):
-        """End the task: add what the robot holds now, and report the result"""
+    def _finish(self, succeeded=False, preempted=False):
+        """End the task: add what the robot holds now, and report the result (succeeded, preempted or aborted)"""
         try:
             self._result.held = held_by(self._robot)
         except Exception as e:  # what it holds is extra information; it must not hide the result itself
             rospy.logerr("Could not tell what the arms hold: {}".format(e))
         if succeeded:
             self._action_server.set_succeeded(self._result)
+        elif preempted:
+            self._action_server.set_preempted(self._result)
         else:
             self._action_server.set_aborted(self._result)
+
+    def _is_busy(self):
+        """True while a step that was stopped but did not end is still running"""
+        if self._busy_step is not None and not self._busy_step[1].is_alive():
+            rospy.loginfo("The stopped step {} has ended; free for new tasks".format(self._busy_step[0]))
+            self._busy_step = None
+        return self._busy_step is not None
+
+    def _stop(self, reason):
+        """
+        Stop the running task: the running step is asked to stop and no further step runs.
+
+        :param reason: CANCELLED (the client cancelled the task) or TIMEOUT (a step ran past its time limit)
+        """
+        if self._stop_reason is None:
+            self._stop_reason = reason
+        self._task_manager.request_preempt()
+
+    def _run_step(self, step_name):
+        """
+        Run the next step of the task in its own thread and wait for it, at most its time limit.
+
+        When the time is up the step is asked to stop (`timeout`); a cancel of the client does the same (`cancelled`,
+        see _cancel). A stopped step gets STOP_GRACE_PERIOD seconds to end; if it does not, the server is busy until
+        it does.
+
+        Example: a step that ends by itself -> (its ActionResult, None); a drive that is still blocked after its 120 s
+        -> (its ActionResult, "timeout"); a step that ignores the stop -> (None, "timeout").
+
+        :param step_name: name of the action of the step, e.g. "navigate-to"
+        :return: (ActionResult, or None when the step did not end; why the server stopped it, or None)
+        :raises: what the step raised
+        """
+        ended = {}
+
+        def run_step():
+            try:
+                ended["result"] = self._task_manager.execute_next_action()
+            except Exception as e:  # handed to the server's thread below
+                ended["error"] = e
+
+        worker = threading.Thread(target=run_step, name="step {}".format(step_name), daemon=True)
+        worker.start()
+        deadline = robot_time() + step_time_limit(step_name, self._step_time_limits)
+        stopped_at = None
+        while worker.is_alive():
+            worker.join(0.1)
+            now = robot_time()
+            if self._stop_reason is None and now > deadline:
+                rospy.logwarn("Step {} ran out of time: stopping it".format(step_name))
+                self._stop(TIMEOUT)
+            if self._stop_reason is not None and stopped_at is None:
+                stopped_at = now
+            if stopped_at is not None and worker.is_alive() and now - stopped_at > STOP_GRACE_PERIOD:
+                rospy.logerr("Step {} did not stop within {} s: busy until it ends".format(step_name,
+                                                                                          STOP_GRACE_PERIOD))
+                self._busy_step = (step_name, worker)
+                return None, self._stop_reason
+        if "error" in ended:
+            raise ended["error"]
+        return ended.get("result"), self._stop_reason
 
     def _add_action_cb(self, goal):
         recipe = yaml.safe_load(goal.recipe.lower())
         rospy.logdebug("Received action recipe: {}".format(goal.recipe))
         self._result = action_server_msgs.msg.TaskResult()
         step_name = ""
+
+        if self._is_busy():
+            busy_step = self._busy_step[0]
+            message = " I am still finishing the {} I had to stop. ".format(busy_step.replace("-", " "))
+            rospy.logerr("Refusing a task: the stopped step {} is still running".format(busy_step))
+            self._result.result = action_server_msgs.msg.TaskResult.RESULT_TASK_CONFIGURATION_FAILED
+            self._result.log_messages.append(message)
+            self._result.outcomes.append(failed_outcome("", NOT_POSSIBLE, message))
+            self._finish()
+            return
+        self._stop_reason = None
 
         try:
             # check if we have a recipe that makes sense, otherwise set result to failed
@@ -95,7 +198,7 @@ class Server(object):
                 rospy.logerr("Setting up state machine failed")
                 return
 
-            while not self._task_manager.done:
+            while not self._task_manager.done and self._stop_reason is None:
                 # Pass feedback to client about what type of action is running
                 feedback = action_server_msgs.msg.TaskFeedback()
                 feedback.current_subtask = self._task_manager.get_next_action_name()
@@ -103,8 +206,19 @@ class Server(object):
                     feedback.last_outcome = self._result.outcomes[-1]
                 self._action_server.publish_feedback(feedback)
                 step_name = class_name_camelcase_to_dashes(feedback.current_subtask or "")
+                if self._stop_reason is not None or self._task_manager.done:
+                    step_name = ""
+                    break  # stopped before this step started
 
-                action_result = self._task_manager.execute_next_action()
+                action_result, stop_reason = self._run_step(step_name)
+                if stop_reason is not None:
+                    # The server stopped this step: its own result does not count
+                    entities = action_result.entities if action_result is not None else []
+                    self._result.outcomes.append(failed_outcome(step_name, stop_reason, entities=entities))
+                    self._result.result = action_server_msgs.msg.TaskResult.RESULT_TASK_EXECUTION_FAILED
+                    self._finish(preempted=stop_reason == CANCELLED)
+                    self._task_manager.clear()
+                    return
                 rospy.logdebug("Result of action execution: {}".format(action_result))
                 self._result.log_messages.append(action_result.message)
                 outcome = step_outcome(step_name, action_result)
@@ -126,9 +240,17 @@ class Server(object):
             self._finish()
             raise
 
+        if self._stop_reason is not None:
+            # Stopped between two steps: the steps that ran succeeded, the rest did not run
+            self._result.outcomes.append(failed_outcome("", self._stop_reason))
+            self._result.result = action_server_msgs.msg.TaskResult.RESULT_TASK_EXECUTION_FAILED
+            self._finish(preempted=self._stop_reason == CANCELLED)
+            return
+
         rospy.logdebug("Execution of state machine succeeded.")
         self._result.result = action_server_msgs.msg.TaskResult.RESULT_SUCCEEDED
         self._finish(succeeded=True)
 
     def _cancel(self):
-        self._task_manager.request_preempt()
+        """The client cancelled the task (or sent a new one, which cancels the running one): stop it"""
+        self._stop(CANCELLED)

@@ -23,8 +23,15 @@ from action_server.actions.action import ActionResult, ConfigurationResult  # no
 from action_server.actions import (answer_question, count_and_tell, find, follow, guide, hand_over,  # noqa: E402
                                    inspect_action, navigate_to, pick_up, place, tell_name_of_person)
 from action_server.client import TaskOutcome, task_outcome_from_result  # noqa: E402
+from robot_skills import get_robot  # noqa: E402
+from robot_skills.arm.arms import GripperTypes  # noqa: E402
 
 APPLE = SimpleNamespace(uuid="apple-3", etype="apple")
+
+
+def arm_holding(entity):
+    """An arm of robot_skills as held_by sees it: what it holds is in its gripper"""
+    return SimpleNamespace(gripper=SimpleNamespace(occupied_by=entity))
 
 
 def _machine(result):
@@ -47,10 +54,16 @@ class TestReasons(unittest.TestCase):
         self.assertEqual([("apple-3", "apple")], [(e.id, e.type) for e in outcome.entities])
 
     def test_held_lists_the_arms_that_hold_something(self):
-        robot = SimpleNamespace(arms={"left": SimpleNamespace(occupied_by=APPLE),
-                                      "right": SimpleNamespace(occupied_by=None)})
+        robot = SimpleNamespace(_arms={"left": arm_holding(APPLE), "right": arm_holding(None)})
         self.assertEqual([("left", "apple-3", "apple")],
                          [(h.arm, h.entity.id, h.entity.type) for h in outcomes.held_by(robot)])
+
+    def test_held_reads_the_gripper_of_the_robot_skills_arms(self):
+        robot = get_robot("mockbot")
+        self.assertEqual([], outcomes.held_by(robot))
+        arm = robot.get_arm(required_gripper_types=[GripperTypes.GRASPING])
+        arm.occupied_by = APPLE  # what pick-up does (PublicArm.occupied_by sets the gripper's)
+        self.assertEqual(["apple-3"], [h.entity.id for h in outcomes.held_by(robot)])
 
 
 def _outcome(action, succeeded, reason="", message=""):
@@ -258,7 +271,7 @@ class TestServer(unittest.TestCase):
 
     def _server(self, task_manager, held=None):
         from action_server.server import Server
-        robot = SimpleNamespace(robot_name="hero", arms={"left": SimpleNamespace(occupied_by=held)})
+        robot = SimpleNamespace(robot_name="hero", _arms={"left": arm_holding(held)})
         server = Server(robot)
         server._task_manager = task_manager
         return server

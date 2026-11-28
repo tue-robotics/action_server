@@ -82,6 +82,8 @@ class Action(object):
         self._required_passed_knowledge = {}
         self._required_skills = []
         self._knowledge = load_knowledge('common')
+        #: Set when the action is asked to stop (cancel); actions check it between the parts of their work
+        self._preempt_requested = False
 
     def _check_parameters(self, config):
         for k, v in self._required_field_prompts.items():
@@ -162,10 +164,21 @@ class Action(object):
         Cancels the execution of the action.
         """
         rospy.loginfo("Canceling executing of action {}.".format(self.get_name()))
+        self._preempt_requested = True
         self._cancel()
 
     def _cancel(self):
+        """
+        Ask the running action to stop soon: preempt its state machines, end its loops. The action server waits
+        step_limits.STOP_GRACE_PERIOD for it to end.
+        """
         raise NotImplementedError("Implement me in {}.".format(self.get_name()))
+
+    @staticmethod
+    def _preempt_if_running(state_machine):
+        """Ask a smach state machine to stop if it runs (state machines that were not set up are None)"""
+        if state_machine is not None and state_machine.is_running():  # a method of smach containers
+            state_machine.request_preempt()
 
     def get_name(self):
         return self.__class__.__name__

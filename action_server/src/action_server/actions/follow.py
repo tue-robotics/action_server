@@ -119,6 +119,8 @@ class Follow(Action):
     def _start(self):
         # Do some awesome following
         res = self._follow_sm.execute()
+        if self._preempt_requested:
+            return  # stopped: do not start driving to the goal on our own
 
         # If we didn't succeed in following, navigate to the goal location if we have one
         if not res == "stopped":

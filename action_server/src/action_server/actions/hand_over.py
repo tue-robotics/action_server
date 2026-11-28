@@ -1,7 +1,7 @@
 import rospy
 
 from .action import Action, ConfigurationData
-from ..outcomes import entity_ref
+from ..outcomes import CANCELLED, entity_ref
 from .entity_description import resolve_entity_description
 from .util.carrying import holds_wanted_object, object_to_fetch, reached, REFERENCE
 
@@ -132,10 +132,16 @@ class HandOver(Action):
 
         attempt = 0
         taken = arm.handover_to_human(timeout=10)
-        while not taken and attempt < 2:
+        while not taken and attempt < 2 and not self._preempt_requested:
             self._robot.speech.speak("Please take it from my gripper.", block=False)
             attempt += 1
             taken = arm.handover_to_human(timeout=10)
+
+        if self._preempt_requested and not taken:
+            # Stopped before anybody took it: keep holding the object rather than dropping it
+            arm.reset()
+            arm.wait_for_motion_done()
+            return False
 
         self._robot.speech.speak("I will open my gripper now.", block=False)
 
@@ -153,6 +159,10 @@ class HandOver(Action):
         # Handover
         person_took_it = self._handover()
         self._execute_result.entities = [entity_ref(self._held_entity)]
+        if self._preempt_requested and not person_took_it:
+            self._execute_result.fail(CANCELLED, " I stopped the hand-over and still hold the {}. ".format(
+                self._object_name()))
+            return
 
         # A hand-over succeeds when the gripper is empty in front of the person (its effect: not holding the object).
         # Whether the person pulled at it is only told: nobody does in simulation, and HERO lets go anyway.
@@ -168,7 +178,7 @@ class HandOver(Action):
             self._execute_result.message += " Nobody took it from my gripper, so I let go of it. "
 
     def _cancel(self):
-        pass
+        pass  # _handover checks _preempt_requested between its waits; its arm motions end within seconds
 
 
 if __name__ == "__main__":
