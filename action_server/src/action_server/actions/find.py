@@ -8,6 +8,7 @@ from robot_smach_states.navigation import Find as StatesFind, NavigateToWaypoint
 from robot_smach_states.util.designators import EdEntityDesignator, VariableDesignator
 from robot_smach_states.util.entity_descriptions import UNCHECKABLE_PERSON_ATTRIBUTES
 from .action import Action, ConfigurationData
+from ..facts import Fact
 from ..outcomes import NOT_FOUND, UNREACHABLE, entity_ref
 from .entity_description import resolve_entity_description
 
@@ -20,6 +21,8 @@ class Find(Action):
      - `location` (required): location to find the object (room or pre-existing world model entity)
      - `object` (required): the object to find.
     """
+
+    EFFECT_NOT_REACHED_REASON = NOT_FOUND
 
     def __init__(self):
         Action.__init__(self)
@@ -256,7 +259,10 @@ class Find(Action):
                     self._execute_result.message = " I found a {} ".format(self._found_name())
                 self._execute_result.succeeded = True
                 self._execute_result.reason = ""  # an earlier place of the search may have failed
-                self._execute_result.entities = [entity_ref(self._found_entity_designator.resolve())]
+                found = self._found_entity_designator.resolve()
+                self._execute_result.entities = [entity_ref(found)]
+                if found is not None and location:
+                    self._effects = [Fact("at", found.uuid, location)]
                 return
             elif res == 'not_found':
                 self._execute_result.fail(NOT_FOUND)  # the message follows below

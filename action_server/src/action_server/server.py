@@ -10,6 +10,7 @@ from action_server_msgs.srv import GetActions, GetActionsResponse
 
 from .action_factory import class_name_camelcase_to_dashes
 from .actions.action import ConfigurationResult
+from .facts import FALSE, FALSE_EFFECT_SENTENCES, STATE_NAMES, check_fact, correct_records
 from .outcomes import CANCELLED, CRASHED, NOT_POSSIBLE, TIMEOUT, failed_outcome, held_by, step_outcome
 from .step_limits import STOP_GRACE_PERIOD, step_time_limit
 from .task_manager import TaskManager
@@ -87,6 +88,31 @@ class Server(object):
             rospy.loginfo("The stopped step {} has ended; free for new tasks".format(self._busy_step[0]))
             self._busy_step = None
         return self._busy_step is not None
+
+    def _judge_effects(self, outcome, action):
+        """
+        Check the effects the action of a step promises, after the step said it succeeded (adr/0004 in tue_robocup
+        challenge_gpsr/doc). A fact found false makes the step fail with the action's reason; a fact the robot cannot
+        tell about (unknown) leaves the step's own result standing. Every checked fact goes into the outcome.
+
+        Example: pick-up says it picked up apple-3, but the gripper feels nothing: (holding arm_center apple-3) is
+        false, so the outcome becomes failed, reason grasp_failed, "I tried to pick it up, but my gripper is empty."
+
+        :param outcome: StepOutcome of the step, which succeeded so far; changed in place
+        :param action: actions.action.Action that ran the step (None when unknown)
+        """
+        if action is None:
+            return
+        for fact in action.effects():
+            state = check_fact(fact, self._robot)
+            rospy.loginfo("Effect {} of {}: {}".format(fact, outcome.action, STATE_NAMES[state]))
+            outcome.effects.append(fact.to_msg(state))
+            if state == FALSE:
+                correct_records(fact, self._robot)  # what was sensed wins: e.g. the arm no longer records the object
+            if state == FALSE and outcome.succeeded:
+                outcome.succeeded = False
+                outcome.reason = action.EFFECT_NOT_REACHED_REASON
+                outcome.message = FALSE_EFFECT_SENTENCES.get(fact.predicate, "That did not work.")
 
     def _stop(self, reason):
         """
@@ -222,9 +248,11 @@ class Server(object):
                 rospy.logdebug("Result of action execution: {}".format(action_result))
                 self._result.log_messages.append(action_result.message)
                 outcome = step_outcome(step_name, action_result)
+                if outcome.succeeded:
+                    self._judge_effects(outcome, self._task_manager.last_action)
                 self._result.outcomes.append(outcome)
                 step_name = ""
-                if not action_result.succeeded:
+                if not outcome.succeeded:  # the action's own result, or an effect found false
                     if not outcome.reason:
                         rospy.logwarn("Action {} failed without a reason".format(outcome.action))
                     self._result.result = action_server_msgs.msg.TaskResult.RESULT_TASK_EXECUTION_FAILED

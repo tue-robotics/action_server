@@ -1,0 +1,246 @@
+"""
+Facts and effects (increment 3c of LLM_PLANNING_DISCUSSION.md 5d, adr/0004, in tue_robocup challenge_gpsr/doc).
+
+- A fact is a PDDL predicate with arguments; each predicate has a check against the robot and the world model.
+- The actions declare their effects after they succeeded.
+- The action server judges a step by its effects: false fails the step with the action's reason, unknown does not.
+
+No robot and no roscore: the robot is a fake or the mock robot. How an arm senses a grasp is robot_skills' business
+(Arm.sensed_holding, tested there); here the fake arm just answers.
+"""
+import os
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+os.environ.setdefault("ROBOT_ENV", "impuls")
+
+from action_server_msgs.msg import Fact as FactMsg  # noqa: E402
+from robot_skills import get_robot  # noqa: E402
+from robot_skills.arm.arms import GripperTypes  # noqa: E402
+from robot_skills.arm.grasp_sensor import GripperMeasurement  # noqa: E402
+
+from action_server import facts, outcomes  # noqa: E402
+from action_server import server as server_module  # noqa: E402
+from action_server.actions import find, hand_over, navigate_to, pick_up, place  # noqa: E402
+from action_server.actions.action import ActionResult, ConfigurationResult  # noqa: E402
+from action_server.facts import FALSE, TRUE, UNKNOWN, Fact, check_fact  # noqa: E402
+
+APPLE = SimpleNamespace(uuid="apple-3", etype="apple")
+
+
+def robot_with_arm(holds=None, senses=GripperMeasurement.HOLDING, entity_in_world_model=True):
+    """
+    A fake robot "hero" with one arm "arm_center" that records `holds` and whose sensors tell `senses`
+    (GripperMeasurement.HOLDING, EMPTY or UNKNOWN; None for an arm that cannot sense a grasp at all)
+    """
+    arm = SimpleNamespace(gripper=SimpleNamespace(occupied_by=holds))
+    if senses is not None:
+        arm.sensed_holding = lambda: senses
+    public_arm = SimpleNamespace(_arm=arm)
+    return SimpleNamespace(robot_name="hero", _arms={"arm_center": arm}, get_arm=mock.Mock(return_value=public_arm),
+                           ed=SimpleNamespace(get_entity=lambda uuid: APPLE if entity_in_world_model else None))
+
+
+class TestFact(unittest.TestCase):
+    def test_a_fact_is_written_as_in_pddl(self):
+        self.assertEqual("(holding arm_center apple-3)", str(Fact("holding", "arm_center", "apple-3")))
+        self.assertEqual("(hand-empty arm_center)", str(Fact("hand-empty", "arm_center")))
+
+    def test_a_fact_as_a_message(self):
+        message = Fact("at", "apple-3", "dinner_table").to_msg(TRUE)
+        self.assertEqual(("at", ["apple-3", "dinner_table"], FactMsg.STATE_TRUE),
+                         (message.predicate, list(message.arguments), message.state))
+
+
+class TestChecks(unittest.TestCase):
+    HOLDING = Fact("holding", "arm_center", "apple-3")
+
+    def test_holding_is_what_the_arm_senses_for_the_recorded_entity(self):
+        self.assertEqual(TRUE, check_fact(self.HOLDING, robot_with_arm(holds=APPLE, senses=GripperMeasurement.HOLDING)))
+        self.assertEqual(FALSE, check_fact(self.HOLDING, robot_with_arm(holds=APPLE, senses=GripperMeasurement.EMPTY)))
+        self.assertEqual(UNKNOWN, check_fact(self.HOLDING,
+                                             robot_with_arm(holds=APPLE, senses=GripperMeasurement.UNKNOWN)))
+
+    def test_an_arm_that_cannot_sense_a_grasp_gives_unknown(self):
+        self.assertEqual(UNKNOWN, check_fact(self.HOLDING, robot_with_arm(holds=APPLE, senses=None)))
+
+    def test_not_recorded_is_not_holding(self):
+        self.assertEqual(FALSE, check_fact(self.HOLDING, robot_with_arm(holds=None)))
+
+    def test_a_false_holding_clears_the_arms_record(self):
+        robot = robot_with_arm(holds=APPLE)
+        facts.correct_records(self.HOLDING, robot)
+        self.assertIsNone(robot._arms["arm_center"].gripper.occupied_by)
+        robot = robot_with_arm(holds=APPLE)
+        facts.correct_records(Fact("at", "apple-3", "dinner_table"), robot)  # no correction for this predicate
+        self.assertIs(APPLE, robot._arms["arm_center"].gripper.occupied_by)
+
+    def test_hand_empty(self):
+        self.assertEqual(TRUE, check_fact(Fact("hand-empty", "arm_center"), robot_with_arm(holds=None)))
+        self.assertEqual(FALSE, check_fact(Fact("hand-empty", "arm_center"), robot_with_arm(holds=APPLE)))
+        self.assertEqual(UNKNOWN, check_fact(Fact("hand-empty", "left_arm"), robot_with_arm()))
+
+    def test_at_and_robot_at(self):
+        self.assertEqual(TRUE, check_fact(Fact("at", "apple-3", "dinner_table"), robot_with_arm()))
+        self.assertEqual(FALSE, check_fact(Fact("at", "apple-3", "dinner_table"),
+                                           robot_with_arm(entity_in_world_model=False)))
+        self.assertEqual(TRUE, check_fact(Fact("robot-at", "dinner_table"), robot_with_arm()))
+
+    def test_a_fact_without_a_check_or_a_check_that_fails_is_unknown(self):
+        self.assertEqual(UNKNOWN, check_fact(Fact("open", "dishwasher"), robot_with_arm()))
+        broken = SimpleNamespace(_arms={}, ed=SimpleNamespace(get_entity=mock.Mock(side_effect=IOError("no ED"))))
+        self.assertEqual(UNKNOWN, check_fact(Fact("at", "apple-3", "dinner_table"), broken))
+
+    def test_on_the_mock_robot(self):
+        robot = get_robot("mockbot")
+        arm = robot.get_arm(required_gripper_types=[GripperTypes.GRASPING])
+        name = facts.arm_name_of(robot, arm)
+        self.assertIn(name, robot._arms)
+        arm.occupied_by = APPLE
+        self.assertEqual(FALSE, check_fact(Fact("hand-empty", name), robot))
+        # mockbot's arm has no sensors for a grasp: unknown
+        self.assertEqual(UNKNOWN, check_fact(Fact("holding", name, "apple-3"), robot))
+
+
+class TestDeclaredEffects(unittest.TestCase):
+    """What each action promises after it succeeded"""
+
+    def setUp(self):
+        self.robot = robot_with_arm()
+        self.public_arm = self.robot.get_arm()
+
+    def test_pick_up(self):
+        action = pick_up.PickUp()
+        action._robot = self.robot
+        action._fsm = mock.Mock(execute=mock.Mock(return_value="done"))
+        action._config_result.context = {"object": {"designator": mock.Mock(resolve=mock.Mock(return_value=APPLE))},
+                                         "arm-designator": mock.Mock(resolve=mock.Mock(return_value=self.public_arm))}
+        action._start()
+        self.assertEqual([Fact("holding", "arm_center", "apple-3")], action.effects())
+        self.assertEqual(outcomes.GRASP_FAILED, action.EFFECT_NOT_REACHED_REASON)
+
+    def test_place(self):
+        action = place.Place()
+        action._robot = self.robot
+        self.public_arm.occupied_by = APPLE
+        action.semantics = SimpleNamespace(arm=None, object=SimpleNamespace(type="apple"))
+        action.context = SimpleNamespace(arm_designator=mock.Mock(resolve=mock.Mock(return_value=self.public_arm)),
+                                         location=SimpleNamespace(id="cabinet"))
+        with mock.patch.object(place, "PlaceSmachState",
+                               return_value=mock.Mock(execute=mock.Mock(return_value="done"))), \
+                mock.patch.object(place.robot_smach_states.util.designators, "Designator",
+                                  return_value=mock.Mock(resolve=mock.Mock(return_value=APPLE))), \
+                mock.patch.object(place.robot_smach_states.util.designators, "EdEntityDesignator"):
+            action._start()
+        self.assertEqual([Fact("hand-empty", "arm_center")], action.effects())
+        self.assertEqual(outcomes.PLACE_FAILED, action.EFFECT_NOT_REACHED_REASON)
+
+    def test_hand_over(self):
+        action = hand_over.HandOver()
+        action._robot = mock.MagicMock()
+        action._robot._arms = self.robot._arms
+        self.public_arm.occupied_by = APPLE
+        self.public_arm.handover_to_human = mock.Mock(return_value=True)
+        for method in ("send_joint_goal", "wait_for_motion_done", "send_gripper_goal", "reset"):
+            setattr(self.public_arm, method, mock.Mock())
+        action.semantics = SimpleNamespace(object=None, source_location=None,
+                                           target_location=SimpleNamespace(id="operator"))
+        action.context = SimpleNamespace(object=None,
+                                         arm_designator=mock.Mock(resolve=mock.Mock(return_value=self.public_arm)))
+        action._start()
+        self.assertEqual([Fact("hand-empty", "arm_center")], action.effects())
+
+    def test_navigate_to(self):
+        action = navigate_to.NavigateTo()
+        action._robot = mock.MagicMock()
+        action._target_name = "dinner_table"
+        action._navigation_state_machine = mock.Mock(execute=mock.Mock(return_value="arrived"))
+        action._start()
+        self.assertEqual([Fact("robot-at", "dinner_table")], action.effects())
+
+    def test_find(self):
+        action = find.Find()
+        action._robot = mock.MagicMock()
+        action._semantics = SimpleNamespace(object=SimpleNamespace(type="apple", id=None, category=None),
+                                            source_location=SimpleNamespace(id="dinner_table"))
+        action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=APPLE))
+        action._find_state_machines = [mock.Mock(execute=mock.Mock(return_value="found"))]
+        action._start()
+        self.assertEqual([Fact("at", "apple-3", "dinner_table")], action.effects())
+
+    def test_a_failed_step_promises_nothing(self):
+        action = navigate_to.NavigateTo()
+        action._robot = mock.MagicMock()
+        action._target_name = "dinner_table"
+        action._navigation_state_machine = mock.Mock(execute=mock.Mock(return_value="unreachable"))
+        action._start()
+        self.assertEqual([], action.effects())
+
+
+class OneStepTaskManager(object):
+    """Runs one step: an action whose result and effects are given"""
+
+    def __init__(self, action_name, result, effects, reason=outcomes.GRASP_FAILED):
+        self._steps = [(action_name, result)]
+        self.last_action = SimpleNamespace(effects=lambda: list(effects), EFFECT_NOT_REACHED_REASON=reason)
+        self.unconfigured_action = None
+
+    def set_up_state_machine(self, recipe):
+        return ConfigurationResult(succeeded=True)
+
+    @property
+    def done(self):
+        return not self._steps
+
+    def get_next_action_name(self):
+        return self._steps[0][0]
+
+    def execute_next_action(self):
+        return self._steps.pop(0)[1]
+
+    def clear(self):
+        self._steps = []
+
+    def request_preempt(self):
+        self.clear()
+
+
+@mock.patch("action_server.server.rospy.Service")
+@mock.patch("action_server.server.actionlib.SimpleActionServer")
+class TestJudgingByEffects(unittest.TestCase):
+    GOAL = SimpleNamespace(recipe='{"actions": [{"action": "pick-up"}]}')
+    HOLDING = Fact("holding", "arm_center", "apple-3")
+
+    def _run(self, effects, how, **robot_readings):
+        """Run one pick-up step that says it succeeded; returns (its outcome, what the task result says is held)"""
+        self.robot = robot_with_arm(holds=APPLE, **robot_readings)
+        server = server_module.Server(self.robot)
+        server._task_manager = OneStepTaskManager(
+            "PickUp", ActionResult(succeeded=True, message="I picked up the apple."), effects)
+        server._add_action_cb(self.GOAL)
+        (result,), _ = getattr(server._action_server, how).call_args
+        return result.outcomes[0], result.held
+
+    def test_a_false_effect_fails_the_step_and_corrects_the_record(self, *_):
+        outcome, held = self._run([self.HOLDING], "set_aborted", senses=GripperMeasurement.EMPTY)
+        self.assertEqual((False, outcomes.GRASP_FAILED), (outcome.succeeded, outcome.reason))
+        self.assertEqual(facts.FALSE_EFFECT_SENTENCES["holding"], outcome.message)
+        self.assertEqual([("holding", FALSE)], [(e.predicate, e.state) for e in outcome.effects])
+        # what was sensed wins: the report no longer says the robot holds the apple
+        self.assertEqual([], held)
+        self.assertIn("I am not holding anything", outcomes.report([outcome], held))
+
+    def test_an_unknown_effect_leaves_the_success_and_the_record(self, *_):
+        outcome, held = self._run([self.HOLDING], "set_succeeded", senses=GripperMeasurement.UNKNOWN)
+        self.assertTrue(outcome.succeeded)
+        self.assertEqual([("holding", UNKNOWN)], [(e.predicate, e.state) for e in outcome.effects])
+        self.assertEqual(["apple-3"], [h.entity.id for h in held])
+
+    def test_true_effects_are_listed(self, *_):
+        outcome, _ = self._run([self.HOLDING], "set_succeeded")
+        self.assertEqual([(["arm_center", "apple-3"], TRUE)], [(list(e.arguments), e.state) for e in outcome.effects])
+
+
+if __name__ == "__main__":
+    unittest.main()

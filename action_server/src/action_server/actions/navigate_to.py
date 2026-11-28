@@ -4,6 +4,7 @@ from robot_smach_states.navigation import NavigateToSymbolic, NavigateToWaypoint
 from robot_smach_states.util.designators import EntityByIdDesignator
 from .action import Action, ConfigurationData
 from .entity_description import resolve_entity_description
+from ..facts import Fact
 from ..outcomes import UNREACHABLE
 
 
@@ -14,6 +15,8 @@ class NavigateTo(Action):
     Parameters to pass to the configure() method are:
      - `object` (required): the id of the entity to navigate to
     """
+
+    EFFECT_NOT_REACHED_REASON = UNREACHABLE
 
     def __init__(self):
         Action.__init__(self)
@@ -54,6 +57,8 @@ class NavigateTo(Action):
 
         semantics = self._parse_semantics(config.semantics)
         context = self._parse_context(config.context)
+        #: Where the drive goes, as named in the recipe (an entity id such as "dinner_table" or "operator")
+        self._target_name = semantics.target_location.id
 
         # navigate to a room
         know_target = False
@@ -157,6 +162,8 @@ class NavigateTo(Action):
 
         if result == 'arrived':
             self._execute_result.succeeded = True
+            if self._target_name:
+                self._effects = [Fact("robot-at", self._target_name)]
             self._execute_result.message = " I successfully navigated."
             self._robot.speech.speak("I arrived!")
         elif result == 'unreachable':

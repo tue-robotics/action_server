@@ -7,6 +7,7 @@ from robot_skills.arm.arms import GripperTypes, PublicArm
 from robot_smach_states.manipulation import Place as PlaceSmachState
 from robot_smach_states.util.designators import ArmDesignator
 from .action import Action, ConfigurationData
+from ..facts import Fact, arm_name_of
 from ..outcomes import PLACE_FAILED, entity_ref
 from .entity_description import resolve_entity_description
 from .util.carrying import holds_wanted_object, object_to_fetch, reached, REFERENCE
@@ -20,6 +21,8 @@ class Place(Action):
      - `entity` (required): Entity to place the object on;
      - `arm-designator` (required): Designator resolving to the arm to place with
     """
+
+    EFFECT_NOT_REACHED_REASON = PLACE_FAILED
 
     def __init__(self):
         Action.__init__(self)
@@ -154,6 +157,9 @@ class Place(Action):
         if state_machine_result == 'done':
             self._execute_result.message = " I placed successfully. "
             self._execute_result.succeeded = True
+            arm_name = arm_name_of(self._robot, arm_designator.resolve())
+            if arm_name:
+                self._effects = [Fact("hand-empty", arm_name)]
         else:
             self._execute_result.fail(PLACE_FAILED, " I failed to place. ")
 

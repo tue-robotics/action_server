@@ -21,3 +21,4 @@ bool succeeded
 string reason          # one of the reasons above; empty when the step succeeded
 EntityRef[] entities   # what the step found or handled, e.g. the apple it picked up
 string message         # what the robot says about this step, e.g. "I picked up the apple."
+Fact[] effects         # what the action promises to be true afterwards, as checked: e.g. (holding arm_center apple-3)

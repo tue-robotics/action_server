@@ -28,6 +28,8 @@ class TaskManager(object):
         self._active_action = None
         #: The action of the recipe that could not be set up, e.g. "place" (None while every action could)
         self.unconfigured_action = None
+        #: The action that ran last (its effects are checked after it), None before the first
+        self.last_action = None
 
     def get_actions(self):
         return self._action_factory.get_action_names()
@@ -156,6 +158,7 @@ class TaskManager(object):
         if not self._action_sequence:
             return ActionResult(succeeded=False, reason=CANCELLED)
         self._active_action = self._action_sequence.pop(0)
+        self.last_action = self._active_action
         try:
             result = self._active_action.start()
         except Exception as e:

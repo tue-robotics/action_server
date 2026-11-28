@@ -1,7 +1,8 @@
 import rospy
 
 from .action import Action, ConfigurationData
-from ..outcomes import CANCELLED, entity_ref
+from ..facts import Fact, arm_name_of
+from ..outcomes import CANCELLED, NOT_POSSIBLE, entity_ref
 from .entity_description import resolve_entity_description
 from .util.carrying import holds_wanted_object, object_to_fetch, reached, REFERENCE
 
@@ -13,6 +14,8 @@ class HandOver(Action):
     Parameters to pass to the configure() method are 'source-location' (required), 'target-location' (required) and
     an object to bring (required).
     """
+
+    EFFECT_NOT_REACHED_REASON = NOT_POSSIBLE
 
     def __init__(self):
         Action.__init__(self)
@@ -121,6 +124,7 @@ class HandOver(Action):
         """
         # TODO: Move this code to the handover smach state
         arm = self.context.arm_designator.resolve()
+        self._arm = arm
         self._held_entity = getattr(arm, "occupied_by", None) if arm else None
         # Remember what the arm holds, before the hand-over empties it
         self._held_name = getattr(getattr(arm, "occupied_by", None), "etype", None) if arm else None
@@ -167,6 +171,9 @@ class HandOver(Action):
         # A hand-over succeeds when the gripper is empty in front of the person (its effect: not holding the object).
         # Whether the person pulled at it is only told: nobody does in simulation, and HERO lets go anyway.
         self._execute_result.succeeded = True
+        arm_name = arm_name_of(self._robot, self._arm)
+        if arm_name:
+            self._effects = [Fact("hand-empty", arm_name)]
         if self.semantics.source_location:
             self._execute_result.message += " I brought a {} from {} to {}. ".format(self._object_name(),
                                                                                      self.semantics.source_location.id,

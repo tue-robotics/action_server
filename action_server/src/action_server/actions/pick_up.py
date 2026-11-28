@@ -5,6 +5,7 @@ from robot_smach_states.manipulation import Grab
 from robot_smach_states.util.designators import UnoccupiedArmDesignator
 from robot_smach_states.util.entity_descriptions import description_satisfies
 from .action import Action, ConfigurationData
+from ..facts import Fact, arm_name_of
 from ..outcomes import GRASP_FAILED, NOT_FOUND, entity_ref
 from .entity_description import resolve_entity_description
 
@@ -17,6 +18,8 @@ class PickUp(Action):
      - `object` (required): the id of the object to grab
      - `object-designator` (required): a designator resolving to the object to grab
     """
+
+    EFFECT_NOT_REACHED_REASON = GRASP_FAILED
 
     def __init__(self):
         Action.__init__(self)
@@ -116,6 +119,10 @@ class PickUp(Action):
         if fsm_result == "done":
             self._execute_result.succeeded = True
             self._execute_result.message += " I picked up the {}. ".format(entity.etype)
+            arm_designator = self._config_result.context.get('arm-designator')
+            arm_name = arm_name_of(self._robot, arm_designator.resolve()) if arm_designator else None
+            if arm_name:
+                self._effects = [Fact("holding", arm_name, entity.uuid)]
         else:
             self._execute_result.fail(GRASP_FAILED)
             self._execute_result.message += " I could not pick up the {}. ".format(entity.etype)

@@ -75,6 +75,10 @@ class Action(object):
     The Action class defines the interface of actions that can be configured and started by the task_manager.
     """
 
+    #: Why the step fails when one of its effects turns out false after the action said it succeeded (one of
+    #: outcomes.REASONS); empty for an action that declares no effects
+    EFFECT_NOT_REACHED_REASON = ""
+
     def __init__(self):
         self._config_result = ConfigurationResult()
         self._execute_result = ActionResult()
@@ -84,6 +88,8 @@ class Action(object):
         self._knowledge = load_knowledge('common')
         #: Set when the action is asked to stop (cancel); actions check it between the parts of their work
         self._preempt_requested = False
+        #: The facts this action promises after it succeeded (facts.Fact), filled in by the action while it runs
+        self._effects = []
 
     def _check_parameters(self, config):
         for k, v in self._required_field_prompts.items():
@@ -179,6 +185,17 @@ class Action(object):
         """Ask a smach state machine to stop if it runs (state machines that were not set up are None)"""
         if state_machine is not None and state_machine.is_running():  # a method of smach containers
             state_machine.request_preempt()
+
+    def effects(self):
+        """
+        The facts this action promises after it succeeded, with the arm and the entities it used; the action server
+        checks them (facts.check_fact). Empty for an action without physical effects (say, ask).
+
+        Example: after picking up apple-3 with HERO's arm -> [Fact("holding", "arm_center", "apple-3")]
+
+        :return: list of facts.Fact
+        """
+        return list(self._effects)
 
     def get_name(self):
         return self.__class__.__name__

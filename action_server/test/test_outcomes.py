@@ -240,6 +240,7 @@ class FakeTaskManager(object):
         self._steps = list(steps)
         self._configuration = configuration or ConfigurationResult(succeeded=True)
         self.unconfigured_action = unconfigured_action
+        self.last_action = None  # no action object: no effects to check
 
     def set_up_state_machine(self, recipe):
         return self._configuration
