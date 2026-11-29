@@ -247,13 +247,18 @@ class TestActionReasons(unittest.TestCase):
 
 
 class FakeTaskManager(object):
-    """Runs given action results in order; an exception in the list is raised by its step"""
+    """
+    Runs given action results in order; an exception in the list is raised by its step. A step is (action class name,
+    result) or (action class name, result, number of its recipe action).
+    """
 
-    def __init__(self, steps, configuration=None, unconfigured_action=None):
+    def __init__(self, steps, configuration=None, unconfigured_action=None, unconfigured_step=0):
         self._steps = list(steps)
         self._configuration = configuration or ConfigurationResult(succeeded=True)
         self.unconfigured_action = unconfigured_action
+        self.unconfigured_step = unconfigured_step
         self.last_action = None  # no action object: no effects to check
+        self.running_step = 0
 
     def set_up_state_machine(self, recipe):
         return self._configuration
@@ -266,7 +271,9 @@ class FakeTaskManager(object):
         return self._steps[0][0]
 
     def execute_next_action(self):
-        _, result = self._steps.pop(0)
+        step = self._steps.pop(0)
+        result = step[1]
+        self.running_step = step[2] if len(step) > 2 else 0
         if isinstance(result, Exception):
             raise result
         return result
@@ -306,6 +313,17 @@ class TestServer(unittest.TestCase):
                          [(o.action, o.succeeded, o.reason) for o in result.outcomes])
         self.assertEqual([], result.held)
 
+    def test_every_outcome_names_its_recipe_action(self, *_):
+        # Recipe: pick-up (set-up added a find before it), then hand-over (a drive added before it)
+        server = self._server(FakeTaskManager([("Find", ActionResult(succeeded=True), 1),
+                                               ("PickUp", ActionResult(succeeded=True), 1),
+                                               ("NavigateTo", ActionResult(reason=outcomes.UNREACHABLE), 2),
+                                               ("HandOver", ActionResult(succeeded=True), 2)]))
+        server._add_action_cb(self.GOAL)
+        result = self._result(server, "set_aborted")
+        self.assertEqual([("find", 1), ("pick-up", 1), ("navigate-to", 2)],
+                         [(o.action, o.step) for o in result.outcomes])
+
     def test_a_task_that_succeeds_reports_what_the_robot_holds(self, *_):
         server = self._server(FakeTaskManager([("PickUp", ActionResult(succeeded=True))]), held=APPLE)
         server._add_action_cb(self.GOAL)
@@ -333,10 +351,11 @@ class TestServer(unittest.TestCase):
         configuration = ConfigurationResult()
         configuration.message = " My gripper is full. "
         configuration.reason = outcomes.GRIPPER_FULL
-        server = self._server(FakeTaskManager([], configuration, unconfigured_action="pick-up"))
+        server = self._server(FakeTaskManager([], configuration, unconfigured_action="pick-up", unconfigured_step=2))
         server._add_action_cb(self.GOAL)
         result = self._result(server, "set_aborted")
-        self.assertEqual([("pick-up", outcomes.GRIPPER_FULL)], [(o.action, o.reason) for o in result.outcomes])
+        self.assertEqual([("pick-up", outcomes.GRIPPER_FULL, 2)],
+                         [(o.action, o.reason, o.step) for o in result.outcomes])
         held = [Holding(arm="left", entity=EntityRef(id="coke-1", type="coke"))]
         self.assertEqual("My gripper is full. I am holding the coke.", outcomes.report(result.outcomes, held))
 

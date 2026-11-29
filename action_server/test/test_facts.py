@@ -187,6 +187,8 @@ class OneStepTaskManager(object):
         self._steps = [(action_name, result)]
         self.last_action = SimpleNamespace(effects=lambda: list(effects), EFFECT_NOT_REACHED_REASON=reason)
         self.unconfigured_action = None
+        self.unconfigured_step = 0
+        self.running_step = 0
 
     def set_up_state_machine(self, recipe):
         return ConfigurationResult(succeeded=True)

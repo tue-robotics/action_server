@@ -264,6 +264,9 @@ def build_plan_schema(vocabulary):
     schema = strict_object({
         "understanding": {"type": "string",
                           "description": "The command in one sentence, in the names the robot knows"},
+        "assessment": {"type": "string",
+                       "description": "Empty for a new command. After a failed task: one sentence on what went wrong "
+                                      "and what is tried now"},
         "substitutions": {"type": "array",
                           "description": "Words of the user that were replaced by a name the robot knows",
                           "items": strict_object({"heard": {"type": "string"}, "used": {"type": "string"}})},

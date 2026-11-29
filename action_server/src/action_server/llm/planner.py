@@ -2,6 +2,8 @@
 Turns a command in natural language into a recipe for the action server, with a language model.
 """
 import json
+import re
+from collections import namedtuple
 
 import rospy
 
@@ -26,15 +28,138 @@ def create_backend(settings):
     return OpenAIBackend(settings)
 
 
-def describe_request(command, follow_ups=()):
+#: A task of the command that ran: the steps the model planned for it (Plan.answer["steps"]), the outcome of every step
+#: that ran (action_server_msgs/StepOutcome) and what the robot held when it ended (action_server_msgs/Holding)
+ExecutedTask = namedtuple("ExecutedTask", ["steps", "outcomes", "held"])
+
+_STATES = {0: "unknown", 1: "true", 2: "false"}
+
+
+#: A value that is one name, as every name in the plan schema is (dinner_table, it, raising_left_arm): written bare
+_NAME = re.compile(r"^[\w-]+$")
+
+
+def _value(value):
+    """A value of a step in the call: a name as it is, any other text quoted ("enjoy your meal")"""
+    text = str(value)
+    return text if _NAME.match(text) else json.dumps(text, ensure_ascii=False)
+
+
+def describe_step(step):
     """
-    :return: the command with the questions and answers that followed it, as told to the model. The robot's
-        instructions file explains this form to the model.
+    One planned step as a call with every role the model gave, in the names and order it wrote them. Nothing is listed
+    here: whatever the plan schema has (schema.build_plan_schema) is written, so a new role needs no change. Roles
+    that are null are left out; a role whose value is an object (the person attributes) is written as its fields.
+
+    Example: {"action": "hand-over", "object": "apple", "person": "operator", "source": "dinner_table", ...}
+    -> 'hand-over(object=apple, person=operator, source=dinner_table)'
+    Example: {"action": "say", "sentence": "the time is 3 pm", ...} -> 'say(sentence="the time is 3 pm")'
+    Example: {"action": "find", "person": "someone", "person_attributes": {"gesture": "waving", ...}, ...}
+    -> 'find(person=someone, gesture=waving)'
+    """
+    arguments = []
+    for role, value in step.items():
+        if role == "action" or value in (None, "", {}, []):
+            continue
+        if isinstance(value, dict):
+            arguments += ["{}={}".format(name, _value(v)) for name, v in value.items() if v not in (None, "")]
+        else:
+            arguments.append("{}={}".format(role, _value(value)))
+    return "{}({})".format(step.get("action"), ", ".join(arguments))
+
+
+def describe_outcomes(action, outcomes):
+    """
+    What came of one planned step, from the outcomes of the steps the robot ran for it (set-up can add steps before an
+    action, e.g. a drive before a hand-over): succeeded or failed with its reason, what it handled, the checked facts.
+
+    Example: "pick-up", [find succeeded, pick-up failed grasp_failed]
+    -> "failed, grasp_failed; handled apple-3 (apple); (at apple-3 dinner_table) true; (holding arm_center apple-3) false"
+    Example: "hand-over", [navigate-to failed unreachable] -> "failed, unreachable in navigate-to"
+    Example: "hand-over", [] -> "not run"
+
+    :param action: the action of the planned step, e.g. "hand-over"
+    :param outcomes: action_server_msgs/StepOutcome of the steps that ran for it, in order
+    """
+    if not outcomes:
+        return "not run"
+    failed = next((o for o in outcomes if not o.succeeded), None)
+    if failed is None:
+        parts = ["succeeded"]
+    else:
+        parts = ["failed, " + (failed.reason or "no reason") +
+                 (" in " + failed.action if failed.action and failed.action != action else "")]
+    entities = []
+    for entity in (e for o in outcomes for e in o.entities):
+        if entity.id not in [e.id for e in entities]:
+            entities.append(entity)
+    if entities:
+        parts.append("handled " + ", ".join("{} ({})".format(e.id, e.type) if e.type else e.id for e in entities))
+    parts += ["({} {}) {}".format(e.predicate, " ".join(e.arguments), _STATES.get(e.state, "unknown"))
+              for o in outcomes for e in o.effects]
+    return "; ".join(parts)
+
+
+def describe_held(held):
+    """
+    What the robot holds, as facts, with what each held entity is.
+
+    Example: [Holding(arm="arm_center", entity=EntityRef(id="coke-1", type="coke"))]
+    -> "Now: (holding arm_center coke-1) true; coke-1 is a coke."
+    Example: [] -> "Now: nothing held."
+    """
+    if not held:
+        return "Now: nothing held."
+    facts = ["(holding {} {}) true".format(h.arm, h.entity.id) for h in held]
+    kinds = ["{} is a {}".format(h.entity.id, h.entity.type) for h in held if h.entity.type]
+    return "Now: {}.".format("; ".join(facts + kinds))
+
+
+def describe_history(history):
+    """
+    What happened with the command so far, for a replan: per try every planned step as a call, numbered, with what
+    came of it (describe_outcomes), then what the robot holds now. The robot's instructions file explains this form to
+    the model.
+
+    Example:
+        What happened (try 1):
+        1. find(object=apple, source=dinner_table): succeeded; handled apple-3 (apple); (at apple-3 dinner_table) true
+        2. pick-up(object=apple, source=dinner_table): failed, grasp_failed; (holding arm_center apple-3) false
+        3. hand-over(object=apple, person=operator): not run
+        Now: nothing held.
+        Plan what is left of the command.
+
+    :param history: list of ExecutedTask, oldest first; the outcomes name their planned step (StepOutcome.step)
+    """
+    lines = []
+    for number, task in enumerate(history, 1):
+        lines.append("What happened (try {}):".format(number))
+        for index, step in enumerate(task.steps, 1):
+            outcomes = [o for o in task.outcomes if o.step == index]
+            lines.append("{}. {}: {}".format(index, describe_step(step), describe_outcomes(step.get("action"),
+                                                                                           outcomes)))
+        # Not part of a step: the task was refused or stopped between two steps
+        lines += ["The task: {}".format(describe_outcomes("", [o]))
+                  for o in task.outcomes if not 1 <= o.step <= len(task.steps)]
+    lines.append(describe_held(history[-1].held if history else []))
+    lines.append("Plan what is left of the command.")
+    return lines
+
+
+def describe_request(command, follow_ups=(), history=()):
+    """
+    :param command: what the user said
+    :param follow_ups: (question of the robot, answer of the user) pairs about this command
+    :param history: list of ExecutedTask: tasks of this command that ran and failed, for a replan
+    :return: the command with the questions and answers that followed it, and what happened when its tasks ran, as
+        told to the model. The robot's instructions file explains this form to the model.
     """
     lines = [command]
     for question, answer in follow_ups:
         lines += ['The robot asked: "{}"'.format(" ".join(question.split())),
                   'The person answered: "{}"'.format(" ".join(answer.split()))]
+    if history:
+        lines += describe_history(history)
     return "\n".join(lines)
 
 
@@ -59,6 +184,11 @@ class Plan(object):
     def ok(self):
         """True when there is a recipe to execute"""
         return self.status == STATUS_OK
+
+    @property
+    def assessment(self):
+        """After a failed task: the model's sentence on what went wrong and what it tries now; empty otherwise"""
+        return self.answer.get("assessment", "")
 
     @property
     def reply(self):
@@ -99,16 +229,18 @@ class LLMPlanner(object):
         rospy.loginfo("LLM planner: {}".format(settings.describe()))
         return cls(create_backend(settings), load_vocabulary(), instructions)
 
-    def plan(self, command, follow_ups=()):
+    def plan(self, command, follow_ups=(), history=()):
         """
         :param command: what the user said
         :param follow_ups: what was asked and answered about this command since, as (question of the robot, answer
             of the user) pairs. The model plans the whole command again with those answers.
+        :param history: list of ExecutedTask: the tasks of this command that ran, for a replan; the model then plans
+            what is left of the command (describe_history)
         :return: Plan
         :raises BackendError: when the model cannot be reached
         :raises PlanError: when the model gives a plan that cannot be executed, also after it was told why
         """
-        messages = [{"role": "user", "content": describe_request(command, follow_ups)}]
+        messages = [{"role": "user", "content": describe_request(command, follow_ups, history)}]
         completions = []
 
         # One correction: a plan that cannot be compiled is sent back once with the reason

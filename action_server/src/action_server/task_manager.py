@@ -32,6 +32,11 @@ class TaskManager(object):
         self.unconfigured_action = None
         #: The action that ran last (its effects are checked after it), None before the first
         self.last_action = None
+        #: The number of the recipe's action (1 = the first) that the running or last step belongs to; 0 before the
+        #: first step. Set-up can add steps before an action (a drive before a hand-over): they get its number.
+        self.running_step = 0
+        #: The number of the recipe's action that could not be set up; 0 while every action could
+        self.unconfigured_step = 0
         self._knowledge = load_knowledge('common')
         #: What the arms hold while the task is set up: starts from the robot's arms, changes with every configured
         #: step (Action.held_after_setup); every step gets it in its context as HELD
@@ -108,6 +113,9 @@ class TaskManager(object):
     def set_up_state_machine(self, recipe):
         configuration_result = ConfigurationResult()
         self.unconfigured_action = None
+        self.unconfigured_step = 0
+        self.last_action = None
+        self.running_step = 0
         self._held = held_by_robot(self._robot, self._knowledge)
 
         i = 0
@@ -124,6 +132,7 @@ class TaskManager(object):
                 configuration_result = ConfigurationResult()  # not the success of the action before it
                 configuration_result.message = " I do not know how to {}. ".format(action_name)
                 self.unconfigured_action = action_name
+                self.unconfigured_step = i + 1
                 return configuration_result
             Action = self._action_factory.get_action(action_name)
             action = Action()
@@ -142,6 +151,8 @@ class TaskManager(object):
 
             # If action configuration succeeded, append configured action to action sequence
             if configuration_result.succeeded:
+                for configured in action_list:
+                    configured.recipe_step = i + 1  # also the steps set-up added before this action
                 self._action_sequence += action_list
             # If action configuration failed, return the configuration result, specifying what went wrong
             elif configuration_result.missing_field:
@@ -149,6 +160,7 @@ class TaskManager(object):
                 return configuration_result
             else:
                 self.unconfigured_action = action_name
+                self.unconfigured_step = i + 1
                 return configuration_result
             i += 1
 
@@ -168,6 +180,7 @@ class TaskManager(object):
             return ActionResult(succeeded=False, reason=CANCELLED)
         self._active_action = self._action_sequence.pop(0)
         self.last_action = self._active_action
+        self.running_step = self._active_action.recipe_step
         try:
             result = self._active_action.start()
         except Exception as e:

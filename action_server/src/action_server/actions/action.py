@@ -82,6 +82,9 @@ class Action(object):
     EFFECT_NOT_REACHED_REASON = ""
 
     def __init__(self):
+        #: The number of the recipe's action this action carries out (1 = the first), set by the task manager at
+        #: set-up; 0 for an action that is not part of a task
+        self.recipe_step = 0
         self._config_result = ConfigurationResult()
         self._execute_result = ActionResult()
         self._required_field_prompts = {}

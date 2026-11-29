@@ -219,7 +219,7 @@ class Server(object):
                     self._result.outcomes.append(failed_outcome(
                         self._task_manager.unconfigured_action or "",
                         getattr(configuration_result, "reason", "") or NOT_POSSIBLE,
-                        self._result.log_messages[-1]))
+                        self._result.log_messages[-1], step=self._task_manager.unconfigured_step))
                 self._finish()
                 self._task_manager.clear()
                 rospy.logerr("Setting up state machine failed")
@@ -241,14 +241,15 @@ class Server(object):
                 if stop_reason is not None:
                     # The server stopped this step: its own result does not count
                     entities = action_result.entities if action_result is not None else []
-                    self._result.outcomes.append(failed_outcome(step_name, stop_reason, entities=entities))
+                    self._result.outcomes.append(failed_outcome(step_name, stop_reason, entities=entities,
+                                                                step=self._task_manager.running_step))
                     self._result.result = action_server_msgs.msg.TaskResult.RESULT_TASK_EXECUTION_FAILED
                     self._finish(preempted=stop_reason == CANCELLED)
                     self._task_manager.clear()
                     return
                 rospy.logdebug("Result of action execution: {}".format(action_result))
                 self._result.log_messages.append(action_result.message)
-                outcome = step_outcome(step_name, action_result)
+                outcome = step_outcome(step_name, action_result, step=self._task_manager.running_step)
                 if outcome.succeeded:
                     self._judge_effects(outcome, self._task_manager.last_action)
                 self._result.outcomes.append(outcome)
@@ -265,7 +266,8 @@ class Server(object):
             rospy.logerr("An error occurred using task recipe: %s\n" % goal.recipe)
             self._result.result = action_server_msgs.msg.TaskResult.RESULT_TASK_EXECUTION_FAILED
             self._result.log_messages = [' I failed to perform the task. ']
-            self._result.outcomes.append(failed_outcome(step_name, CRASHED))
+            self._result.outcomes.append(failed_outcome(step_name, CRASHED,
+                                                        step=self._task_manager.running_step if step_name else 0))
             self._finish()
             raise
 

@@ -36,6 +36,8 @@ class StepsTaskManager(object):
         self.stop_requested = threading.Event()
         self.unconfigured_action = None
         self.last_action = None  # no action object: no effects to check
+        self.unconfigured_step = 0
+        self.running_step = 0
 
     def set_up_state_machine(self, recipe):
         return ConfigurationResult(succeeded=True)

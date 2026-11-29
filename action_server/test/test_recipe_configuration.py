@@ -80,6 +80,8 @@ def _configure_in_child(robot, recipe, queue, holding=None):
             queue.put({"succeeded": result.succeeded, "missing_field": result.missing_field,
                        "message": result.message.strip(), "reason": result.reason,
                        "chain": [action.get_name() for action in task_manager._action_sequence],
+                       "steps": [action.recipe_step for action in task_manager._action_sequence],
+                       "unconfigured_step": task_manager.unconfigured_step,
                        "person_searches": [_person_search(action) for action in task_manager._action_sequence
                                            if _person_search(action)]})
         except Exception as e:  # a crash is a result too
@@ -186,6 +188,20 @@ class TestObjects(RecipeTestCase):
         self.assertChain([{"action": "pick-up", "object": COKE, "source-location": at("dinner_table")},
                           {"action": "place", "object": IT, "target-location": at("cabinet")}],
                          ["Find", "PickUp", "NavigateTo", "Place"])
+
+    def test_every_action_carries_the_number_of_its_recipe_action(self):
+        """The steps set-up adds before an action belong to that action, so an outcome can be told per plan step"""
+        result = configure([{"action": "pick-up", "object": COKE, "source-location": at("dinner_table")},
+                            {"action": "place", "object": IT, "target-location": at("cabinet")}])
+        self.assertEqual(["Find", "PickUp", "NavigateTo", "Place"], result["chain"])
+        self.assertEqual([1, 1, 2, 2], result["steps"])
+
+    def test_a_refused_action_is_named_by_its_number(self):
+        # The mock robot has two arms: the third pick-up is refused
+        result = configure([{"action": "pick-up", "object": COKE, "source-location": at("dinner_table")},
+                            {"action": "pick-up", "object": APPLE, "source-location": at("dinner_table")},
+                            {"action": "pick-up", "object": BANANA, "source-location": at("dinner_table")}])
+        self.assertEqual(("gripper_full", 3), (result["reason"], result["unconfigured_step"]), result)
 
     def test_place_what_was_found(self):
         # The second Find is redundant (an action added before another gets no context), but it is today's chain
@@ -475,7 +491,8 @@ class TestPlannerRecipes(RecipeTestCase):
                     "sentence": None}
             full.update(s)
             full_steps.append(full)
-        plan = {"understanding": "", "substitutions": [], "status": "ok", "steps": full_steps, "reply": ""}
+        plan = {"understanding": "", "assessment": "", "substitutions": [], "status": "ok", "steps": full_steps,
+                "reply": ""}
         return compile_plan(plan, self.vocabulary)["actions"]
 
     def test_bring_me_a_coke(self):

@@ -31,7 +31,8 @@ def step(action, **roles):
 
 
 def plan(*steps, **fields):
-    full = {"understanding": "", "substitutions": [], "status": "ok", "steps": list(steps), "reply": ""}
+    full = {"understanding": "", "assessment": "", "substitutions": [], "status": "ok", "steps": list(steps),
+            "reply": ""}
     full.update(fields)
     return full
 
@@ -205,6 +206,30 @@ class TestPlanner(unittest.TestCase):
                          'The robot asked: "Which object would you like me to pick up?"\n'
                          'The person answered: "the apple"', backend.requests[0][0]["content"])
 
+    def test_what_happened_is_told_to_the_model_for_a_replan(self):
+        from action_server_msgs.msg import EntityRef, Fact, Holding, StepOutcome
+        from action_server.llm import ExecutedTask
+        steps = [step("find", object="apple", source="dinner_table"), step("pick-up", object="apple"),
+                 step("hand-over", object="apple", person="operator")]
+        outcomes = [StepOutcome(action="find", step=1, succeeded=True, entities=[EntityRef(id="apple-3", type="apple")],
+                                effects=[Fact(predicate="at", arguments=["apple-3", "dinner_table"], state=1)]),
+                    StepOutcome(action="pick-up", step=2, succeeded=False, reason="grasp_failed",
+                                effects=[Fact(predicate="holding", arguments=["arm_center", "apple-3"], state=2)])]
+        held = [Holding(arm="arm_center", entity=EntityRef(id="coke-1", type="coke"))]
+        backend = FakeBackend(plan(step("pick-up", object="apple", source="dinner_table")))
+        LLMPlanner(backend, VOCABULARY, self.INSTRUCTIONS).plan(
+            "bring me an apple", history=[ExecutedTask([dict(s) for s in steps], outcomes, held)])
+
+        self.assertEqual("bring me an apple\n"
+                         "What happened (try 1):\n"
+                         "1. find(object=apple, source=dinner_table): succeeded; handled apple-3 (apple); "
+                         "(at apple-3 dinner_table) true\n"
+                         "2. pick-up(object=apple): failed, grasp_failed; (holding arm_center apple-3) false\n"
+                         "3. hand-over(object=apple, person=operator): not run\n"
+                         "Now: (holding arm_center coke-1) true; coke-1 is a coke.\n"
+                         "Plan what is left of the command.", backend.requests[0][0]["content"])
+
+
     def test_a_rejected_plan_is_sent_back_once_with_the_reason(self):
         backend = FakeBackend(plan(step("navigate-to")), plan(step("navigate-to", destination="kitchen")))
         result = LLMPlanner(backend, VOCABULARY, self.INSTRUCTIONS).plan("go there")
@@ -218,6 +243,75 @@ class TestPlanner(unittest.TestCase):
         with self.assertRaises(PlanError):
             LLMPlanner(backend, VOCABULARY, self.INSTRUCTIONS).plan("go there")
         self.assertEqual(2, len(backend.requests))
+
+
+class TestDescribeWhatHappened(unittest.TestCase):
+    """The text a replan tells the model: nothing of the plan is lost, outcomes are told per planned step"""
+
+    def test_every_role_of_a_step_is_told(self):
+        from action_server.llm.planner import describe_step
+        self.assertEqual('say(sentence="the time is 3 pm")', describe_step(step("say", sentence="the time is 3 pm")))
+        self.assertEqual("hand-over(object=apple, person=anna, source=dinner_table, destination=living_room)",
+                         describe_step(step("hand-over", object="apple", person="anna", source="dinner_table",
+                                            destination="living_room")))
+        self.assertEqual("tell-name-of-person(person=someone, source=kitchen, gesture=waving)",
+                         describe_step(step("tell-name-of-person", person="someone", source="kitchen",
+                                            person_attributes={"gesture": "waving", "pose": None})))
+        self.assertEqual("navigate-to(destination=kitchen)", describe_step(step("navigate-to", destination="kitchen")))
+
+    def test_every_property_of_the_plan_schema_is_told(self):
+        """A role added to the schema reaches the replan text with no change to describe_step"""
+        from action_server.llm.planner import describe_step
+        definitions = build_plan_schema(VOCABULARY)["$defs"]
+
+        def a_value(definition):
+            """A value the schema allows for a property: the first name of an enum, a word for free text"""
+            for option in definition.get("anyOf", [definition]):
+                if "$ref" in option:
+                    option = definitions[option["$ref"].split("/")[-1]]
+                if option.get("type") == "object":
+                    return {name: a_value(d) for name, d in option["properties"].items()}
+                if "enum" in option:
+                    return option["enum"][0]
+                if option.get("type") == "string":
+                    return "some text"
+            return None
+
+        properties = definitions["step"]["properties"]
+        full = {name: a_value(d) for name, d in properties.items()}
+        full["action"] = "say"
+        told = describe_step(full)
+        for name, value in full.items():
+            for v in (value.values() if isinstance(value, dict) else [value]):
+                self.assertIn(str(v), told, "{} is not told: {}".format(name, told))
+
+    def test_a_step_set_up_added_is_told_with_the_planned_step(self):
+        """A drive set-up added before a hand-over fails: the hand-over failed there"""
+        from action_server_msgs.msg import StepOutcome
+        from action_server.llm import ExecutedTask
+        from action_server.llm.planner import describe_history
+        steps = [step("hand-over", object="apple", person="operator")]
+        outcomes = [StepOutcome(action="find", step=1, succeeded=True),
+                    StepOutcome(action="pick-up", step=1, succeeded=True),
+                    StepOutcome(action="navigate-to", step=1, succeeded=False, reason="unreachable")]
+        self.assertEqual("1. hand-over(object=apple, person=operator): failed, unreachable in navigate-to",
+                         describe_history([ExecutedTask(steps, outcomes, [])])[1])
+
+    def test_every_try_is_told_and_what_is_outside_the_steps(self):
+        from action_server_msgs.msg import StepOutcome
+        from action_server.llm import ExecutedTask
+        from action_server.llm.planner import describe_history
+        first = ExecutedTask([step("find", object="apple", source="cabinet")],
+                             [StepOutcome(action="find", step=1, succeeded=False, reason="not_found")], [])
+        refused = ExecutedTask([step("find", object="apple", source="dinner_table")],
+                               [StepOutcome(action="", step=0, succeeded=False, reason="timeout")], [])
+        self.assertEqual(["What happened (try 1):",
+                          "1. find(object=apple, source=cabinet): failed, not_found",
+                          "What happened (try 2):",
+                          "1. find(object=apple, source=dinner_table): not run",
+                          "The task: failed, timeout",
+                          "Now: nothing held.",
+                          "Plan what is left of the command."], describe_history([first, refused]))
 
 
 class StubClient(object):

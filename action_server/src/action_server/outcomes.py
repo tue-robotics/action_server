@@ -86,21 +86,22 @@ def held_by(robot):
     return held
 
 
-def step_outcome(action, result):
+def step_outcome(action, result, step=0):
     """
     The outcome of a step from what its action returned.
 
     :param action: name of the action as in the recipe, e.g. "pick-up"
     :param result: actions.action.ActionResult
+    :param step: number of the recipe's action the step belongs to (1 = the first), 0 when none
     :return: StepOutcome
     """
-    return StepOutcome(action=action, succeeded=bool(result.succeeded),
+    return StepOutcome(action=action, step=step, succeeded=bool(result.succeeded),
                        reason="" if result.succeeded else result.reason,
                        entities=[e for e in result.entities if e is not None],
                        message=(result.message or "").strip())
 
 
-def failed_outcome(action, reason, message="", entities=()):
+def failed_outcome(action, reason, message="", entities=(), step=0):
     """
     An outcome of a step that failed for a reason found outside the action (set-up, crash, cancel, timeout).
 
@@ -111,8 +112,9 @@ def failed_outcome(action, reason, message="", entities=()):
     :param reason: one of REASONS
     :param message: what the robot says about it; empty to use REASON_SENTENCES
     :param entities: EntityRef of what the step had found or handled
+    :param step: number of the recipe's action the step belongs to (1 = the first), 0 when none
     """
-    return StepOutcome(action=action, succeeded=False, reason=reason, message=message.strip(),
+    return StepOutcome(action=action, step=step, succeeded=False, reason=reason, message=message.strip(),
                        entities=[e for e in entities if e is not None])
 
 

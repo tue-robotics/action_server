@@ -17,6 +17,9 @@ string REASON_CANCELLED=cancelled
 string REASON_CRASHED=crashed
 
 string action          # the action of the step, as in the recipe, e.g. "pick-up"
+uint16 step            # the number of the recipe's action this step belongs to (1 = the first); 0 when none.
+                       # One action of the recipe can run as several steps: set-up adds the steps it needs,
+                       # e.g. a navigate-to before a hand-over, with the number of that hand-over
 bool succeeded
 string reason          # one of the reasons above; empty when the step succeeded
 EntityRef[] entities   # what the step found or handled, e.g. the apple it picked up
