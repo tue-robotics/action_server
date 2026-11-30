@@ -228,6 +228,12 @@ class TestObjects(RecipeTestCase):
                           {"action": "place", "object": IT, "target-location": at("cabinet")}],
                          ["Find", "Find", "PickUp", "NavigateTo", "Place"])
 
+    def test_ask_for_help_then_fetch_from_where_the_person_put_it(self):
+        self.assertChain([{"action": "ask-for-help", "sentence": "Could you put the coke on the cabinet?"},
+                          {"action": "hand-over", "object": COKE, "source-location": at("cabinet"),
+                           "target-location": {"type": "person", "id": "operator"}}],
+                         ["AskForHelp", "Find", "PickUp", "NavigateTo", "HandOver"])
+
     def test_count_objects(self):
         self.assertChain([{"action": "count-and-tell", "object": COKE, "location": at("dinner_table")}],
                          ["CountAndTell"])

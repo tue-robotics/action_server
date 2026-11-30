@@ -1,6 +1,7 @@
 # List of all skills/actions that are going to be registered
 
 from .answer_question import AnswerQuestion
+from .ask_for_help import AskForHelp
 from .arm_goal import ArmGoal
 from .count_and_tell import CountAndTell
 from .demo_presentation import DemoPresentation

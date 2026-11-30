@@ -134,6 +134,12 @@ class TestCompile(unittest.TestCase):
                                  step("place", object="food", source="cabinet", destination="dinner_table"),
                                  step("hand-over", object="drink", person="operator", source="dinner_table")))
 
+    def test_ask_for_help(self):
+        self.assertEqual([{"action": "ask-for-help", "sentence": "Could you open the dishwasher for me?"}],
+                         actions(step("ask-for-help", sentence="Could you open the dishwasher for me?")))
+        with self.assertRaises(PlanError):
+            actions(step("ask-for-help"))  # what to ask is needed
+
     def test_say_keeps_the_recipe_parseable(self):
         self.assertEqual([{"action": "say", "sentence": "joke"}, {"action": "say", "sentence": "its a nice day"}],
                          actions(step("say", sentence="joke"), step("say", sentence="it's a \"nice\"\nday")))

@@ -20,8 +20,8 @@ from action_server_msgs.msg import EntityRef, Holding, StepOutcome, TaskResult  
 
 from action_server import outcomes  # noqa: E402
 from action_server.actions.action import ActionResult, ConfigurationResult  # noqa: E402
-from action_server.actions import (answer_question, count_and_tell, find, follow, guide, hand_over,  # noqa: E402
-                                   inspect_action, navigate_to, pick_up, place, tell_name_of_person)
+from action_server.actions import (answer_question, ask_for_help, count_and_tell, find, follow, guide,  # noqa: E402
+                                   hand_over, inspect_action, navigate_to, pick_up, place, tell_name_of_person)
 from action_server.client import TaskOutcome, task_outcome_from_result  # noqa: E402
 from robot_skills import get_robot  # noqa: E402
 from robot_skills.arm.arms import GripperTypes  # noqa: E402
@@ -240,6 +240,39 @@ class TestActionReasons(unittest.TestCase):
         action = tell_name_of_person.TellNameOfPerson()
         action._grammar = ""
         self.assertFailed(outcomes.NO_ANSWER, self._run(action))
+
+    def _help(self, *heard):
+        """A help request where the person answers `heard` in turn (None: silence)"""
+        self.robot.hmi.query.reset_mock()
+        self.robot.hmi.query.side_effect = [hmi.TimeoutException("nothing") if h is None else SimpleNamespace(sentence=h)
+                                            for h in heard]
+        action = ask_for_help.AskForHelp()
+        action._sentence = "Could you open the dishwasher for me?"
+        return self._run(action)
+
+    def test_a_help_request_that_is_done_succeeds(self):
+        for answer in ["done", "I did it!", "Okay.", "it is done"]:
+            result = self._help(answer)
+            self.assertTrue(result.succeeded, answer)
+            self.assertEqual([], ask_for_help.AskForHelp().effects())  # the next step checks whether it happened
+
+    def test_a_refused_help_request_is_not_possible(self):
+        for answer in ["no", "I can't.", "I cannot do that"]:
+            self.assertFailed(outcomes.NOT_POSSIBLE, self._help(answer))
+
+    def test_a_help_request_nobody_answers_is_no_answer_after_two_windows_of_30_s(self):
+        self.assertFailed(outcomes.NO_ANSWER, self._help(None, None))
+        self.assertEqual([30.0, 30.0], [c[1]["timeout"] for c in self.robot.hmi.query.call_args_list])
+
+    def test_an_answer_heard_in_the_second_window_counts(self):
+        self.assertTrue(self._help(None, "done").succeeded)
+        self.assertTrue(self._help("maybe", "yes").succeeded)  # not understood: HERO asks again
+        self.assertFailed(outcomes.NO_ANSWER, self._help("maybe", "perhaps"))
+
+    def test_the_help_grammar_holds_every_phrase(self):
+        grammar = ask_for_help.grammar()
+        for phrase in ask_for_help.DONE_PHRASES + ask_for_help.REFUSED_PHRASES:
+            self.assertIn(phrase, grammar)
 
     def test_count_and_tell(self):
         action = count_and_tell.CountAndTell()

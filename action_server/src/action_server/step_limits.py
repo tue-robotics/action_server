@@ -16,6 +16,7 @@ STEP_TIME_LIMITS = {
     "place": 120.0,
     "hand-over": 90.0,  # three waits of 10 s for the person to take the object, and three arm motions
     "say": 20.0,
+    "ask-for-help": 90.0,  # the request, two listening windows of 30 s and a reminder (35g)
     "answer-question": 60.0,
     "tell-name-of-person": 60.0,
     "inspect": 90.0,

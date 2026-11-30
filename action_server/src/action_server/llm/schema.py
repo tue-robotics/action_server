@@ -184,6 +184,11 @@ ACTIONS = [
                [(PERSON,)], _hand_over),
     ActionSpec("say", "sentence", "Say something.",
                [(SENTENCE,)], _say),
+    ActionSpec("ask-for-help", "sentence = what to ask the person to do",
+               "Ask a person to change something HERO cannot change itself (open or close a door or container, put an "
+               "object where HERO can reach it, move an obstacle) and wait until they say it is done. Never to put "
+               "something into HERO's gripper or take it out.",
+               [(SENTENCE,)], _say),
     ActionSpec("follow", "person; source = where the person is; destination = where they are going",
                "Drive behind a person.",
                [(PERSON,)], _follow),

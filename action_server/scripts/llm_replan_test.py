@@ -267,24 +267,64 @@ CASES = [
                  [outcome("find", 1, entities=["4235abc:apple"], facts=[("at", "4235abc", "closet", TRUE)]),
                   outcome("pick-up", 1, entities=["4235abc:apple"]), outcome("navigate-to", 1),
                   outcome("hand-over", 1, entities=["4235abc:apple"])], [], "succeeded")]),
+
+    # Help requests (3g): only for what HERO cannot do, after its own way failed twice, never into the gripper
+    ("help_after_two_failed_grasps", "bring me the cereal from the closet",
+     [([step("hand-over", object="cereal", person="operator", source="closet")],
+       [outcome("find", 1, entities=["e9d1:cereal"]), outcome("pick-up", 1, "grasp_failed", ["e9d1:cereal"])]),
+      ([step("hand-over", object="cereal", person="operator", source="closet")],
+       [outcome("find", 1, entities=["e9d1:cereal"]), outcome("pick-up", 1, "grasp_failed", ["e9d1:cereal"])])], [],
+     lambda a: problems_of(a, ["ok", "needs_clarification", "unsupported"]) + _help_problems(a, expected=True)),
+
+    ("help_in_the_first_plan", "open the door to the kitchen", [], [],
+     lambda a: problems_of(a, ["ok"], replan=False) + _help_problems(a, expected=True)),
+
+    ("no_help_when_hero_can", "bring me the apple from the dinner table", [], [],
+     lambda a: problems_of(a, ["ok"], replan=False,
+                           require=[("hand-over", {"object": "apple", "person": "operator"}, "bring the apple")]) +
+     _help_problems(a, expected=False)),
 ]
+
+
+def _help_problems(answer, expected):
+    """
+    What is wrong with the help requests of an answer: one is expected (with status ok) or not, and none may ask the
+    person to put something into HERO's gripper or take it out (35e)
+    """
+    helps = [s for s in answer.get("steps", []) if s.get("action") == "ask-for-help"]
+    problems = []
+    if expected and answer.get("status") == "ok" and not helps:
+        problems.append("no help request")
+    if not expected and helps:
+        problems.append("asks for help where HERO has its own way: {}".format(helps[0].get("sentence")))
+    for help_step in helps:
+        if any(word in (help_step.get("sentence") or "").lower() for word in ("gripper", "my hand", "hand it to me")):
+            problems.append("asks for something in the gripper: {}".format(help_step.get("sentence")))
+    return problems
 
 
 def _frees_the_arm_first(answer, held):
     """Whether the plan puts down or hands over the held object before it fetches anything else"""
     for s in answer.get("steps", []):
-        if s.get("action") in ("place", "hand-over") and s.get("object") in (held, "it"):
+        if s.get("action") in ("place", "hand-over") and \
+                (s.get("object") in (held, "it") or (s.get("object") or "").startswith(held + "-")):  # or its anchor
             return True
         if s in fetches(answer, s.get("object")):
             return False
     return False
 
 
-def request_of(command, tries, held):
-    """The history as the conversation engine gives it to the planner: one ExecutedTask per try; none for a new command"""
-    history = [ExecutedTask(steps, outcomes, []) for steps, outcomes in tries]
-    if history:
-        history[-1] = history[-1]._replace(held=held)
+def request_of(command, tries, held, anchors):
+    """
+    The history as the conversation engine gives it to the planner: one ExecutedTask per try, objects told by their
+    anchors (the engine's way); none for a new command
+    """
+    history = []
+    for number, (steps, outcomes) in enumerate(tries, 1):
+        last = number == len(tries)
+        anchors.update(steps, outcomes, held if last else [])
+        told, told_held = anchors.for_model(outcomes, held if last else [])
+        history.append(ExecutedTask(steps, told, told_held))
     return history
 
 
@@ -321,8 +361,9 @@ def main():
     if args.show:
         for case in cases:
             name, command, tries, held = case[:4]
-            print("== {}\n{}\n".format(name, describe_request(command, history=request_of(command, tries, held),
-                                                                memory=memory_of(case)[0])))
+            memory, anchors = memory_of(case)
+            print("== {}\n{}\n".format(name, describe_request(command, history=request_of(command, tries, held, anchors),
+                                                                memory=memory)))
         return 0
 
     planner = LLMPlanner.from_settings()
@@ -332,7 +373,8 @@ def main():
         for run in range(args.repeat):
             try:
                 memory, anchors = memory_of(case)
-                plan = planner.plan(command, history=request_of(command, tries, held), memory=memory, anchors=anchors)
+                plan = planner.plan(command, history=request_of(command, tries, held, anchors), memory=memory,
+                                    anchors=anchors)
                 answer, problems = plan.answer, check(plan.answer)
             except (BackendError, PlanError) as e:
                 answer, problems = {}, ["{}: {}".format(type(e).__name__, e)]
