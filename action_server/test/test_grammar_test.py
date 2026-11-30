@@ -154,9 +154,10 @@ class TestGrammarTest(unittest.TestCase):
         The test is based on the current (at the time of writing) grammar of the demo challenge (which is therefore
         copied to this file)
         """
-        # Export a (default) robot env. This is necessary because the action server
-        # loads knowledge on construction of actions.
-        # It is desirable to improve this in the future.
+        # A (default) robot env, because the action server loads knowledge on construction of actions. Only for this
+        # test: left set, it made every later test of the same run load this environment (known issue #18)
+        self.addCleanup(os.environ.__setitem__ if "ROBOT_ENV" in os.environ else os.environ.pop, "ROBOT_ENV",
+                        *([os.environ["ROBOT_ENV"]] if "ROBOT_ENV" in os.environ else []))
         os.environ["ROBOT_ENV"] = "robotics_testlabs"
 
         # Construct a Mockbot object and add a number of static entities

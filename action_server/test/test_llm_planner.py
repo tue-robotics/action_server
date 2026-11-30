@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import tempfile
@@ -12,6 +13,10 @@ from action_server.llm.claude_code_backend import ClaudeCodeBackend
 from action_server.llm.planner import create_backend
 from action_server.llm.knowledge import KnowledgeError, render_prompt
 from action_server.llm.schema import ACTIONS
+
+#: The OpenAI SDK is optional (the backend imports it only when it is used, llm/backend.py): its tests run where it is
+#: installed and are skipped, with this reason, where it is not
+NO_OPENAI = importlib.util.find_spec("openai") is None, "the openai package is not installed (optional backend)"
 
 VOCABULARY = Vocabulary(
     rooms=["kitchen", "living_room"],
@@ -464,6 +469,7 @@ class StubClient(object):
                                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5))
 
 
+@unittest.skipIf(*NO_OPENAI)
 class TestBackend(unittest.TestCase):
     SCHEMA = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
     MESSAGES = [{"role": "user", "content": "go to the kitchen"}]
@@ -737,6 +743,7 @@ class TestSettings(unittest.TestCase):
                                  environ={})
         self.assertEqual("https://api.anthropic.com", settings.base_url)
 
+    @unittest.skipIf(*NO_OPENAI)
     def test_the_provider_decides_the_backend(self):
         self.assertIsInstance(create_backend(Settings("foundry", "m", "k", base_url="https://x/anthropic")),
                               ClaudeBackend)
