@@ -31,7 +31,8 @@ def held_by_robot(robot, knowledge):
     as HELD entries.
 
     Example: HERO holding apple-3 -> [{"arm-designator": <arm_center>, "object": {"designator": <apple-3>,
-    "type": "apple", "category": "food"}}]; empty arms -> []
+    "id": "apple-3", "type": "apple", "category": "food"}}]; empty arms -> []. The id lets a step that names this very
+    object (an anchor of the planner) find it among what is held.
 
     :param robot: robot_skills.Robot
     :param knowledge: the 'common' knowledge of the environment (for the category of the held object)
@@ -48,7 +49,8 @@ def held_by_robot(robot, knowledge):
                                                    required_gripper_types=[GripperTypes.GRASPING])).lockable()
         arm_designator.lock()
         held.append({"arm-designator": arm_designator,
-                     "object": {"designator": EdEntityDesignator(robot, uuid=entity.uuid), "type": entity.etype,
+                     "object": {"designator": EdEntityDesignator(robot, uuid=entity.uuid), "id": entity.uuid,
+                                "type": entity.etype,
                                 "category": knowledge.get_object_category(entity.etype)
                                 if entity.etype in knowledge.object_names else None}})
     return held

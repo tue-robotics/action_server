@@ -143,6 +143,21 @@ class TestActionReasons(unittest.TestCase):
         self.assertTrue(result.succeeded)
         self.assertEqual(["apple-3"], [e.id for e in result.entities])
 
+    def test_find_says_whether_it_found_the_object_seen_before(self):
+        """An anchor (3f): the world model kept the id only when this look saw that object again"""
+        for found_id, said in [("apple-3", "I found the apple I saw before"),
+                               ("apple-9", "The apple I saw before is not there, but I found another apple")]:
+            action = find.Find()
+            action._robot = mock.Mock()
+            action._semantics = SimpleNamespace(object=SimpleNamespace(type="apple", id="apple-3", category=None),
+                                                source_location=SimpleNamespace(id="dinner_table"))
+            found = SimpleNamespace(uuid=found_id, etype="apple")
+            action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=found))
+            action._find_state_machines = [_machine("found")]
+            result = self._run(action)
+            self.assertTrue(result.succeeded)
+            self.assertIn(said, result.message)
+
     def _pick_up(self, machine_result, entity):
         action = pick_up.PickUp()
         action._fsm = _machine(machine_result)

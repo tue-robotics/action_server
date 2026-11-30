@@ -314,6 +314,137 @@ class TestDescribeWhatHappened(unittest.TestCase):
                           "Plan what is left of the command."], describe_history([first, refused]))
 
 
+class TestDescribeMemory(unittest.TestCase):
+    """Memory across commands as told to the model (34a, 34b, 34g)"""
+
+    def remembered(self, command, steps, outcomes, held, result, follow_ups=()):
+        from action_server.llm import RememberedCommand
+        return RememberedCommand(command, list(follow_ups), steps, outcomes, held, result)
+
+    def test_earlier_commands_come_before_the_new_one(self):
+        from action_server_msgs.msg import StepOutcome
+        from action_server.llm import describe_request
+        earlier = self.remembered("bring me an apple from the dinner table",
+                                  [step("find", object="apple", source="dinner_table"),
+                                   step("hand-over", object="apple", person="operator")],
+                                  [StepOutcome(action="find", step=1, succeeded=False, reason="not_found")], [],
+                                  "failed (not_found)", follow_ups=[("Which apple?", "any")])
+        self.assertEqual("Earlier commands (oldest first):\n"
+                         "Command 1: bring me an apple from the dinner table\n"
+                         'The robot asked: "Which apple?"\n'
+                         'The person answered: "any"\n'
+                         "1. find(object=apple, source=dinner_table): failed, not_found\n"
+                         "2. hand-over(object=apple, person=operator): not run\n"
+                         "Result: failed (not_found). Held at the end: nothing held.\n"
+                         "New command:\n"
+                         "a banana then?", describe_request("a banana then?", memory=[earlier]))
+
+    def test_a_command_without_steps_is_remembered_with_its_reply(self):
+        from action_server.llm.planner import describe_memory
+        self.assertEqual(["Earlier commands (oldest first):", "Command 1: bring me the stapler",
+                          'Result: not done: "I do not know a stapler."', "New command:"],
+                         describe_memory([self.remembered("bring me the stapler", [], [], None,
+                                                          'not done: "I do not know a stapler."')]))
+
+    def test_a_command_of_the_ner_parser_is_remembered_by_its_outcomes(self):
+        from action_server_msgs.msg import EntityRef, Holding, StepOutcome
+        from action_server.llm.planner import describe_memory
+        outcomes = [StepOutcome(action="find", succeeded=True, entities=[EntityRef(id="coke-1", type="coke")]),
+                    StepOutcome(action="pick-up", succeeded=True)]
+        held = [Holding(arm="left", entity=EntityRef(id="coke-1", type="coke"))]
+        self.assertEqual(["Command 1: bring me a coke (parsed without the language model)",
+                          "- find: succeeded; handled coke-1 (coke)", "- pick-up: succeeded",
+                          "Result: succeeded. Held at the end: (holding left coke-1) true; coke-1 is a coke."],
+                         describe_memory([self.remembered("bring me a coke", None, outcomes, held, "succeeded")])[1:-1])
+
+    def test_no_memory_no_block(self):
+        from action_server.llm import describe_request
+        self.assertEqual("go to the kitchen", describe_request("go to the kitchen", memory=[]))
+
+    def test_memory_reaches_the_model(self):
+        backend = FakeBackend(plan(step("navigate-to", destination="kitchen")))
+        planner = LLMPlanner(backend, VOCABULARY, TestPlanner.INSTRUCTIONS)
+        planner.plan("go there", memory=[self.remembered("bring me the stapler", [], [], None, "not done")])
+        self.assertTrue(backend.requests[0][0]["content"].startswith("Earlier commands (oldest first):"))
+
+
+class TestAnchors(unittest.TestCase):
+    """Anchors: the short names of objects HERO handled (llm/anchors.py, 3f decisions 34c and 34l-34o)"""
+
+    def outcome(self, action, step_number, entity=None, succeeded=True, facts=()):
+        from action_server_msgs.msg import EntityRef, Fact, StepOutcome
+        return StepOutcome(action=action, step=step_number, succeeded=succeeded,
+                           entities=[EntityRef(id=entity[0], type=entity[1])] if entity else [],
+                           effects=[Fact(predicate=f[0], arguments=list(f[1:-1]), state=f[-1]) for f in facts])
+
+    def test_one_name_per_object_numbered_per_type_and_never_reused(self):
+        from action_server.llm import Anchors
+        anchors = Anchors()
+        self.assertEqual(["apple-1", "apple-2", "coke-1", "apple-1"],
+                         [anchors.name("a1", "apple"), anchors.name("a2", "apple"), anchors.name("c1", "coke"),
+                          anchors.name("a1", "apple")])
+        anchors.keep(["apple-2"])
+        self.assertEqual(["apple-2"], anchors.names)
+        self.assertEqual("apple-3", anchors.name("a3", "apple"))  # apple-1 is not given again while memory lasts
+        anchors.clear()
+        self.assertEqual("apple-1", anchors.name("a4", "apple"))
+
+    def test_where_an_object_was_last(self):
+        from action_server_msgs.msg import EntityRef, Holding
+        from action_server.llm import Anchors
+        from action_server.llm.anchors import AT, GIVEN, HELD
+        anchors = Anchors()
+        steps = [step("pick-up", object="apple", source="dinner_table"),
+                 step("place", object="apple", destination="cabinet")]
+        anchors.update(steps, [self.outcome("find", 1, ("a1", "apple"), facts=[("at", "a1", "dinner_table", 1)])], [])
+        self.assertEqual(("a1", "apple", (AT, "dinner_table")), anchors.resolve("apple-1"))
+        anchors.update(steps, [self.outcome("place", 2, ("a1", "apple"))], [])
+        self.assertEqual((AT, "cabinet"), anchors.resolve("apple-1")[2])
+        anchors.update([], [], [Holding(arm="arm_center", entity=EntityRef(id="a1", type="apple"))])
+        self.assertEqual((HELD, "arm_center"), anchors.resolve("apple-1")[2])
+        anchors.update([step("hand-over", object="apple-1", person="operator")],
+                       [self.outcome("hand-over", 1, ("a1", "apple"))], [])
+        self.assertEqual((GIVEN, "operator"), anchors.resolve("apple-1")[2])
+
+    def test_the_model_is_told_anchors_not_world_model_ids(self):
+        from action_server_msgs.msg import EntityRef, Holding
+        from action_server.llm import Anchors
+        anchors = Anchors()
+        original = [self.outcome("find", 1, ("4235abc", "apple"), facts=[("at", "4235abc", "dinner_table", 1)])]
+        outcomes, held = anchors.for_model(original, [Holding(arm="arm_center",
+                                                              entity=EntityRef(id="4235abc", type="apple"))])
+        self.assertEqual(("apple-1", ["apple-1", "dinner_table"], "apple-1"),
+                         (outcomes[0].entities[0].id, outcomes[0].effects[0].arguments, held[0].entity.id))
+        self.assertEqual("4235abc", original[0].entities[0].id)  # what the robot reported stays as it was
+
+    def anchors_with_apple_on_the_table(self):
+        from action_server.llm import Anchors
+        anchors = Anchors()
+        anchors.update([], [self.outcome("find", 1, ("4235abc", "apple"), facts=[("at", "4235abc", "dinner_table", 1)])],
+                       [])
+        return anchors
+
+    def test_the_schema_offers_the_anchors(self):
+        anchors = self.anchors_with_apple_on_the_table()
+        self.assertIn("apple-1", build_plan_schema(VOCABULARY, anchors)["$defs"]["object"]["enum"])
+        self.assertNotIn("apple-1", build_plan_schema(VOCABULARY)["$defs"]["object"]["enum"])
+
+    def test_an_anchor_becomes_the_object_and_is_fetched_where_it_was_last_seen(self):
+        anchors = self.anchors_with_apple_on_the_table()
+        recipe = compile_plan(plan(step("hand-over", object="apple-1", person="operator")), VOCABULARY, anchors)
+        self.assertEqual({"id": "4235abc", "type": "apple"}, recipe["actions"][0]["object"])
+        self.assertEqual({"id": "dinner_table"}, recipe["actions"][0]["source-location"])
+
+    def test_an_anchor_given_away_or_in_an_action_for_a_kind_is_sent_back(self):
+        anchors = self.anchors_with_apple_on_the_table()
+        with self.assertRaisesRegex(PlanError, "kind of object"):
+            compile_plan(plan(step("count-and-tell", object="apple-1", source="dinner_table")), VOCABULARY, anchors)
+        anchors.update([step("hand-over", object="apple-1", person="operator")],
+                       [self.outcome("hand-over", 1, ("4235abc", "apple"))], [])
+        with self.assertRaisesRegex(PlanError, "was given to operator"):
+            compile_plan(plan(step("pick-up", object="apple-1")), VOCABULARY, anchors)
+
+
 class StubClient(object):
     """Stands in for openai.OpenAI: records the request and returns one prepared message"""
     def __init__(self, content='{"status": "ok"}', refusal=None):

@@ -203,6 +203,25 @@ class TestObjects(RecipeTestCase):
                             {"action": "pick-up", "object": BANANA, "source-location": at("dinner_table")}])
         self.assertEqual(("gripper_full", 3), (result["reason"], result["unconfigured_step"]), result)
 
+    def test_an_object_seen_before_is_fetched_and_placed_by_its_id(self):
+        """An anchor of the planner (3f): the recipe names the object by its world-model id and type"""
+        seen = {"id": "e3f1", "type": "coke"}
+        self.assertChain([{"action": "pick-up", "object": seen, "source-location": at("dinner_table")},
+                          {"action": "place", "object": seen, "target-location": at("cabinet")}],
+                         ["Find", "PickUp", "NavigateTo", "Place"])
+
+    def test_the_held_object_named_by_its_id_is_placed_without_fetching(self):
+        self.assertChain([{"action": "place", "object": {"id": "held-coke", "type": "coke"},
+                           "target-location": at("cabinet")}],
+                         ["NavigateTo", "Place"], holding={"leftArm": "coke"})
+
+    def test_another_object_of_the_type_held_is_not_the_one_named(self):
+        """Holding a coke does not mean holding the coke seen before: that one is fetched"""
+        result = configure([{"action": "place", "object": {"id": "e3f1", "type": "coke"},
+                             "source-location": at("dinner_table"), "target-location": at("cabinet")}],
+                           holding={"leftArm": "coke"})
+        self.assertIn("PickUp", result["chain"], result)
+
     def test_place_what_was_found(self):
         # The second Find is redundant (an action added before another gets no context), but it is today's chain
         self.assertChain([{"action": "find", "object": COKE, "source-location": at("dinner_table")},

@@ -204,9 +204,10 @@ ACTIONS = [
 # knowledge, and the actions that are no commands of a user (arm-goal, gripper-goal, reset-wm, ...).
 _ACTIONS_BY_NAME = {spec.name: spec for spec in ACTIONS}
 
-#: The actions that can be asked for "a drink": HERO picks a drink when it sees what is there. Count-and-tell counts
-#: objects of one type, and inspect and the others take no object.
-ACTIONS_THAT_TAKE_A_CATEGORY = ("find", "pick-up", "place", "hand-over")
+#: The actions that take one object. That object can be a category ("a drink": HERO picks a drink when it sees what is
+#: there) or an anchor (apple-1: one object HERO saw before, llm/anchors.py). Count-and-tell counts objects of one
+#: type, and inspect and the others take no object.
+ACTIONS_THAT_TAKE_ONE_OBJECT = ("find", "pick-up", "place", "hand-over")
 
 
 def describe_person_attributes():
@@ -223,23 +224,26 @@ def describe_actions():
     return "\n".join("- `{}` ({}): {}".format(spec.name, spec.roles, spec.summary) for spec in ACTIONS)
 
 
-def _choices(vocabulary):
-    """The values each role may take"""
-    return {OBJECT: vocabulary.object_names + vocabulary.categories + [PREVIOUS_OBJECT],
+def _choices(vocabulary, anchors=None):
+    """The values each role may take; the object can also be an anchor of memory (anchors: llm.anchors.Anchors)"""
+    return {OBJECT: vocabulary.object_names + vocabulary.categories + [PREVIOUS_OBJECT] +
+            (anchors.names if anchors is not None else []),
             PERSON: [OPERATOR, SOMEONE] + vocabulary.people,
             SOURCE: vocabulary.locations,
             DESTINATION: vocabulary.locations}
 
 
-def build_plan_schema(vocabulary):
+def build_plan_schema(vocabulary, anchors=None):
     """
     The JSON schema of a plan. It follows the rules of OpenAI structured output: every property is required
     (a role that is not used is null) and no other properties are allowed.
 
     :param vocabulary: Vocabulary; its names are the only values the model can give for a role
+    :param anchors: llm.anchors.Anchors of memory: their names (apple-1) are objects the model can name too; None for
+        none
     :return: JSON schema as a dict
     """
-    choices = _choices(vocabulary)
+    choices = _choices(vocabulary, anchors)
 
     def nullable(definition):
         return {"anyOf": [{"$ref": "#/$defs/" + definition}, {"type": "null"}]}
@@ -302,7 +306,7 @@ def _check_step(index, step, choices, vocabulary):
                 index, spec.name, role, checked[role], ", ".join(allowed)))
     if checked[SENTENCE] is not None and not isinstance(checked[SENTENCE], str):
         raise PlanError("step {} ({}) has a sentence that is not text".format(index, spec.name))
-    if checked[OBJECT] in vocabulary.categories and spec.name not in ACTIONS_THAT_TAKE_A_CATEGORY:
+    if checked[OBJECT] in vocabulary.categories and spec.name not in ACTIONS_THAT_TAKE_ONE_OBJECT:
         raise PlanError("step {} ({}) needs one specific object, not the category '{}'".format(
             index, spec.name, checked[OBJECT]))
 
@@ -340,12 +344,14 @@ def _check_person_attributes(index, spec, attributes, person):
     return given
 
 
-def compile_plan(plan, vocabulary):
+def compile_plan(plan, vocabulary, anchors=None):
     """
     Turn the plan of the model into a recipe for the action server.
 
     :param plan: the plan as a dict, following build_plan_schema
     :param vocabulary: Vocabulary the plan was made with
+    :param anchors: llm.anchors.Anchors the plan was made with; an anchor becomes the object's world-model id and type,
+        and a fetch of it without a source looks where it was last seen. None for none.
     :return: {"actions": [...]}; no actions when the status of the plan is not ok
     :raises PlanError: when the plan cannot be executed as it is
     """
@@ -360,11 +366,41 @@ def compile_plan(plan, vocabulary):
     if not isinstance(steps, list) or not steps:
         raise PlanError("status is ok but there are no steps")
 
-    choices = _choices(vocabulary)
+    choices = _choices(vocabulary, anchors)
     actions = []
     for index, step in enumerate(steps):
         spec, checked = _check_step(index, step, choices, vocabulary)
+        anchored = _anchored(index, spec, checked, anchors)
         action = {"action": spec.name}
         action.update(spec.build(checked, vocabulary))
+        if anchored is not None:
+            action["object"] = anchored
         actions.append(action)
     return {"actions": actions}
+
+
+def _anchored(index, spec, checked, anchors):
+    """
+    For a step whose object is an anchor: the object's description for the action server ({"id": <world-model id>,
+    "type": "apple"}); a step that fetches it without a source gets the place where it was last seen. None for a step
+    without an anchor.
+
+    Example: pick-up(object=apple-1), apple-1 last seen on the dinner table -> {"id": "4235...94c2", "type": "apple"},
+    and the step's source becomes dinner_table.
+
+    :raises PlanError: for an anchor in an action that takes no single object, or one HERO gave away
+    """
+    from .anchors import AT, GIVEN  # here: anchors import the action_server messages
+    resolved = anchors.resolve(checked[OBJECT]) if anchors is not None and checked[OBJECT] else None
+    if resolved is None:
+        return None
+    entity_id, entity_type, last = resolved
+    if spec.name not in ACTIONS_THAT_TAKE_ONE_OBJECT:
+        raise PlanError("step {} ({}) cannot take {}: it takes a kind of object; use {}".format(
+            index, spec.name, checked[OBJECT], entity_type))
+    if last is not None and last[0] == GIVEN:
+        raise PlanError("step {} ({}): {} was given to {}; HERO cannot fetch it again".format(
+            index, spec.name, checked[OBJECT], last[1]))
+    if last is not None and last[0] == AT and not checked[SOURCE]:
+        checked[SOURCE] = last[1]  # it lies there: a fetch looks there (not when held: then it is taken from the arm)
+    return {"id": entity_id, "type": entity_type}

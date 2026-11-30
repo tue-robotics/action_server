@@ -34,6 +34,13 @@ ExecutedTask = namedtuple("ExecutedTask", ["steps", "outcomes", "held"])
 
 _STATES = {0: "unknown", 1: "true", 2: "false"}
 
+#: A command HERO handled earlier, for memory across commands (LLM_PLANNING_DISCUSSION.md 5d, 34a-34g): what was said
+#: (the command, and the questions and answers about it), the plan steps of its last try (Plan.answer["steps"]; empty
+#: when the model answered without steps, None when the NER parser handled it), the outcomes of its last task
+#: (action_server_msgs/StepOutcome, empty when no task ran), what the robot held at the end (action_server_msgs/Holding;
+#: None when no task ran, so it is not known) and how it ended (e.g. "succeeded", "failed (not_found)", "not done: ...")
+RememberedCommand = namedtuple("RememberedCommand", ["command", "follow_ups", "steps", "outcomes", "held", "result"])
+
 
 #: A value that is one name, as every name in the plan schema is (dinner_table, it, raising_left_arm): written bare
 _NAME = re.compile(r"^[\w-]+$")
@@ -115,6 +122,94 @@ def describe_held(held):
     return "Now: {}.".format("; ".join(facts + kinds))
 
 
+def describe_follow_ups(follow_ups):
+    """
+    The questions the robot asked about a command and the answers, one line each.
+
+    Example: [("Which table?", "the dinner table")]
+    -> ['The robot asked: "Which table?"', 'The person answered: "the dinner table"']
+    """
+    lines = []
+    for question, answer in follow_ups:
+        lines += ['The robot asked: "{}"'.format(" ".join(question.split())),
+                  'The person answered: "{}"'.format(" ".join(answer.split()))]
+    return lines
+
+
+def _held_at_the_end(held):
+    """What was held when a remembered command ended, as facts; empty when that is not known (no task ran)"""
+    if held is None:
+        return ""
+    return " Held at the end: {}.".format(describe_held(held)[len("Now: "):].rstrip("."))
+
+
+def _result_line(remembered):
+    """How a remembered command ended, e.g. 'Result: failed (not_found). Held at the end: nothing held.'"""
+    result = remembered.result.rstrip()
+    return "Result: {}{}{}".format(result, "" if result[-1:] in '."!?' else ".", _held_at_the_end(remembered.held))
+
+
+def describe_remembered_command(number, remembered):
+    """
+    A command HERO handled earlier with a plan (34a): the command, its questions and answers, the last try as calls
+    per plan step with what came of them (as in a replan), and how it ended. One function, so the form can be replaced as
+    a whole.
+
+    Example:
+        Command 1: bring me an apple from the dinner table
+        1. find(object=apple, source=dinner_table): failed, not_found
+        2. hand-over(object=apple, person=operator): not run
+        Result: failed (not_found). Held at the end: nothing held.
+
+    :param number: its number in memory, 1 = the oldest
+    :param remembered: RememberedCommand with plan steps
+    """
+    lines = ["Command {}: {}".format(number, remembered.command)] + describe_follow_ups(remembered.follow_ups)
+    for index, step in enumerate(remembered.steps, 1):
+        outcomes = [o for o in remembered.outcomes if o.step == index]
+        lines.append("{}. {}: {}".format(index, describe_step(step), describe_outcomes(step.get("action"), outcomes)))
+    lines.append(_result_line(remembered))
+    return lines
+
+
+def describe_unplanned_command(number, remembered):
+    """
+    A command HERO handled earlier without a plan of the model (34g): the model answered without steps (unsupported,
+    or a question that was not answered), or the NER parser handled it and only its outcomes per action are known.
+    One function, so the form can be replaced as a whole.
+
+    Example: Command 2: bring me the stapler / Result: not done: "I do not know a stapler."
+    Example: Command 3: bring me a coke (parsed without the language model) / - find: succeeded; handled ... /
+             Result: failed (grasp_failed). Held at the end: nothing held.
+
+    :param number: its number in memory, 1 = the oldest
+    :param remembered: RememberedCommand without plan steps
+    """
+    lines = ["Command {}: {}{}".format(number, remembered.command,
+                                        " (parsed without the language model)" if remembered.steps is None else "")]
+    lines += describe_follow_ups(remembered.follow_ups)
+    lines += ["- {}: {}".format(o.action or "the task", describe_outcomes(o.action, [o])) for o in remembered.outcomes]
+    lines.append(_result_line(remembered))
+    return lines
+
+
+def describe_memory(memory):
+    """
+    The commands HERO handled earlier, oldest first, each with describe_remembered_command (a plan) or
+    describe_unplanned_command (no plan), then the marker of the new command. Empty without memory.
+
+    :param memory: list of RememberedCommand, oldest first
+    """
+    if not memory:
+        return []
+    lines = ["Earlier commands (oldest first):"]
+    for number, remembered in enumerate(memory, 1):
+        describe = describe_remembered_command if remembered.steps else describe_unplanned_command
+        lines += describe(number, remembered)
+    lines.append("New command:")
+    return lines
+
+
 def describe_history(history):
     """
     What happened with the command so far, for a replan: per try every planned step as a call, numbered, with what
@@ -146,18 +241,16 @@ def describe_history(history):
     return lines
 
 
-def describe_request(command, follow_ups=(), history=()):
+def describe_request(command, follow_ups=(), history=(), memory=()):
     """
     :param command: what the user said
     :param follow_ups: (question of the robot, answer of the user) pairs about this command
     :param history: list of ExecutedTask: tasks of this command that ran and failed, for a replan
-    :return: the command with the questions and answers that followed it, and what happened when its tasks ran, as
-        told to the model. The robot's instructions file explains this form to the model.
+    :param memory: list of RememberedCommand: the commands before this one, oldest first
+    :return: the earlier commands, then the command with the questions and answers that followed it, and what happened
+        when its tasks ran, as told to the model. The robot's instructions file explains this form to the model.
     """
-    lines = [command]
-    for question, answer in follow_ups:
-        lines += ['The robot asked: "{}"'.format(" ".join(question.split())),
-                  'The person answered: "{}"'.format(" ".join(answer.split()))]
+    lines = describe_memory(memory) + [command] + describe_follow_ups(follow_ups)
     if history:
         lines += describe_history(history)
     return "\n".join(lines)
@@ -229,27 +322,33 @@ class LLMPlanner(object):
         rospy.loginfo("LLM planner: {}".format(settings.describe()))
         return cls(create_backend(settings), load_vocabulary(), instructions)
 
-    def plan(self, command, follow_ups=(), history=()):
+    def plan(self, command, follow_ups=(), history=(), memory=(), anchors=None):
         """
         :param command: what the user said
         :param follow_ups: what was asked and answered about this command since, as (question of the robot, answer
             of the user) pairs. The model plans the whole command again with those answers.
         :param history: list of ExecutedTask: the tasks of this command that ran, for a replan; the model then plans
             what is left of the command (describe_history)
+        :param memory: list of RememberedCommand: the commands HERO handled before this one, oldest first
+            (describe_memory); the model uses them when the command refers back to them
+        :param anchors: llm.anchors.Anchors that history and memory are told in: the model may name those objects
+            (apple-1), and the recipe gets their world-model ids. None for none.
         :return: Plan
         :raises BackendError: when the model cannot be reached
         :raises PlanError: when the model gives a plan that cannot be executed, also after it was told why
         """
-        messages = [{"role": "user", "content": describe_request(command, follow_ups, history)}]
+        messages = [{"role": "user", "content": describe_request(command, follow_ups, history, memory)}]
+        # The objects the model may name: the environment's, and the anchors of memory (only then built per request)
+        schema = build_plan_schema(self._vocabulary, anchors) if anchors is not None and anchors.names else self.schema
         completions = []
 
         # One correction: a plan that cannot be compiled is sent back once with the reason
         for attempt in range(2):
-            completion = self._backend.complete(self.system_prompt, messages, self.schema)
+            completion = self._backend.complete(self.system_prompt, messages, schema)
             completions.append(completion)
             try:
                 answer = json.loads(completion.text)
-                recipe = compile_plan(answer, self._vocabulary)
+                recipe = compile_plan(answer, self._vocabulary, anchors)
             except (ValueError, PlanError) as e:
                 rospy.logwarn("LLM planner: plan for '{}' rejected: {}".format(command, e))
                 if attempt == 1:

@@ -184,8 +184,12 @@ class Find(Action):
             self._nav_areas[self._semantics.source_location.id] = self._knowledge.get_inspect_position(
                 self._semantics.source_location.id)
 
-        # Set up the designator with the object description
+        # Set up the designator with the object description. An object seen before is named by its world-model id (an
+        # anchor of the planner, LLM_PLANNING_DISCUSSION.md 34l): that object when this look sees it again, otherwise
+        # another one that fits the type
         entity_description = {'type': self._semantics.object.type, 'category': self._semantics.object.category}
+        if self._seen_before_id():
+            entity_description['id'] = self._seen_before_id()
         description_designator = VariableDesignator(entity_description)
 
         location_designator = None
@@ -212,10 +216,18 @@ class Find(Action):
         self._config_result.context['object'] = {'designator': self._found_entity_designator,
                                                  'type': self._semantics.object.type,
                                                  'category': self._semantics.object.category}
+        if self._seen_before_id():
+            self._config_result.context['object']['id'] = self._seen_before_id()
         self._config_result.context['location'] = {'designator': location_designator}
         if self._semantics.source_location.id:
             self._config_result.context['location']['id'] = self._semantics.source_location.id
         self._config_result.succeeded = True
+
+    def _seen_before_id(self):
+        """The world-model id of the object to find when it is one HERO saw before (an anchor); None otherwise"""
+        if self._semantics.object.type == 'person':
+            return None
+        return self._semantics.object.id or None
 
     def _found_name(self):
         """What HERO found: the type of the found entity ("apple"), else the description ("a food")"""
@@ -254,6 +266,15 @@ class Find(Action):
                     self._point_at_person(self._found_entity_designator.resolve())
                     self._navigation_state_machine.execute()
                     self._robot.speech.speak("Hi there!")
+                elif self._seen_before_id():
+                    # The world model kept the id only when this look saw that same object again
+                    found = self._found_entity_designator.resolve()
+                    same = found is not None and found.uuid == self._seen_before_id()
+                    sentence = "I found the {} I saw before".format(self._found_name()) if same else \
+                        "The {} I saw before is not there, but I found another {}".format(self._found_name(),
+                                                                                         self._found_name())
+                    self._robot.speech.speak(sentence)
+                    self._execute_result.message = " {}. ".format(sentence)
                 else:
                     self._robot.speech.speak("Hey, I found a {}!".format(self._found_name()))
                     self._execute_result.message = " I found a {} ".format(self._found_name())
