@@ -133,15 +133,15 @@ The Action life cycle consists of the following phases:
 
 ## LLM task planner
 
-`action_server.llm` turns a command in natural language into a recipe with a language model. `LLM_PROVIDER` chooses
-the service: `openai` (also any server that speaks the OpenAI API) and `azure` go through the OpenAI SDK; `foundry`
-(Claude in Microsoft Foundry) and `anthropic` go through the Messages API, because Claude models have no OpenAI-style
-endpoint there.
+`action_server.llm` turns a command in natural language into a recipe with a language model. The model is reached
+through [llm_client](https://github.com/tue-robotics/llm_client)'s `planner` job: the robot's bringup says which
+backend answers it (a model server on the robot, or Claude, OpenAI, Azure in the cloud), so the planner does not know
+which service it talks to.
 
 ```python
 from action_server.llm import LLMPlanner
 
-plan = LLMPlanner.from_settings().plan("could you get me a pepsi")
+plan = LLMPlanner.from_config().plan("could you get me a pepsi")
 plan.recipe  # {"actions": [{"action": "hand-over", "object": {"type": "coke"}, ...}]}
 plan.reply   # "I will bring you a coke, I do not have pepsi."
 ```
@@ -158,18 +158,15 @@ with the command, `planner.plan(command, follow_ups=[(question, answer)])`, and 
 
 | What | Where |
 |---|---|
-| Service, model and API key | `.env/llm.env`, see [.env/README.md](.env/README.md) |
+| Which model answers (profiles local / cloud) | `<robot>_bringup/parameters/llm/llm_client.yaml`, see llm_client's README |
+| API keys | `llm_client/.env/llm.env` (not committed) |
 | Instructions for the model, per robot | `<robot>_bringup/parameters/llm/task_planner.md` |
 | Actions the planner can use | `ACTIONS` in [schema.py](action_server/src/action_server/llm/schema.py) |
 
-The `openai` and `azure` providers need the OpenAI SDK, `pip install openai` (2.2.0 is the newest release for the
-Python 3.8 of ROS Noetic). The Claude providers only need `requests`: the Anthropic SDK has no release for Python 3.8
-with the Foundry client or structured output. For development without access to those services, `claude_code` runs
-the Claude Code CLI with its own login (`claude`, then `/login`); it needs no key, and each request takes a few seconds
-more. Check the settings without a robot:
+`LLM_PROFILE=local` (or `cloud`) switches the profile for a test. Check the model without a robot:
 
 ```bash
-rosrun action_server llm_smoke_test.py --ping          # one tiny request: are the key, the address and the model right?
+rosrun action_server llm_smoke_test.py --ping          # one tiny request: are the address, the key and the model right?
 rosrun action_server llm_smoke_test.py                 # plans a few commands
 rosrun action_server llm_smoke_test.py --configure "bring me a coke"   # also: does the action server accept the recipe?
 rosrun action_server llm_smoke_test.py --show-prompt   # what the model receives; makes no request

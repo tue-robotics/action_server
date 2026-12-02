@@ -9,8 +9,8 @@ steps, written as the action server reports them) and check that its answer is a
     llm_replan_test.py --show           print the request of every case; no request is made
 
 A check accepts every sensible answer, not one plan: after "not found" both looking elsewhere and asking the person
-pass. The cases are written for the impuls environment (ROBOT_ENV=impuls). Needs the settings of .env/llm.env, as
-llm_smoke_test.py; no robot and no roscore.
+pass. The cases are written for the impuls environment (ROBOT_ENV=impuls). The model is llm_client's planner job, as
+in llm_smoke_test.py (LLM_PROFILE=local for the model server); no robot and no roscore.
 
 The set stays as the measure for later changes of the planner: memory (3f), the action registry (item S) and a local
 model (L2). Exit code 1 when a case failed.
@@ -366,7 +366,7 @@ def main():
                                                                 memory=memory)))
         return 0
 
-    planner = LLMPlanner.from_settings()
+    planner = LLMPlanner.from_config()
     failures = 0
     for case in cases:
         name, command, tries, held, check = case[:5]

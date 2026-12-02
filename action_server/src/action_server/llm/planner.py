@@ -2,30 +2,45 @@
 Turns a command in natural language into a recipe for the action server, with a language model.
 """
 import json
+import logging
 import re
 from collections import namedtuple
 
 import rospy
+from llm_client import for_job
+from llm_client.settings import read_values
 
-from .backend import OpenAIBackend
-from .claude_backend import ClaudeBackend
-from .claude_code_backend import ClaudeCodeBackend
 from .knowledge import describe_vocabulary, find_knowledge_file, load_vocabulary, render_prompt
 from .schema import PlanError, SAY_KEYWORDS, STATUS_OK, build_plan_schema, compile_plan, describe_actions, \
     describe_person_attributes
-from .settings import CLAUDE_PROVIDERS, load_settings
 
 
-def create_backend(settings):
+class _RospyHandler(logging.Handler):
+    """Gives the records of a Python logger to rospy, so they reach the screen and /rosout"""
+
+    def emit(self, record):
+        message = self.format(record)
+        if record.levelno >= logging.ERROR:
+            rospy.logerr(message)
+        elif record.levelno >= logging.WARNING:
+            rospy.logwarn(message)
+        elif record.levelno >= logging.INFO:
+            rospy.loginfo(message)
+        else:
+            rospy.logdebug(message)
+
+
+def forward_llm_client_logs():
     """
-    :param settings: Settings
-    :return: the backend for the provider in the settings
+    llm_client logs with the standard logging module (it has no ROS); in a node those records would only reach the
+    node's log file. This sends them to rospy: a fallback from the cloud, and every request when the configuration
+    has logging: true.
     """
-    if settings.provider == "claude_code":
-        return ClaudeCodeBackend(settings)
-    if settings.provider in CLAUDE_PROVIDERS:
-        return ClaudeBackend(settings)
-    return OpenAIBackend(settings)
+    logger = logging.getLogger("llm_client")
+    if not any(isinstance(handler, _RospyHandler) for handler in logger.handlers):
+        logger.addHandler(_RospyHandler())
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
 
 
 #: A task of the command that ran: the steps the model planned for it (Plan.answer["steps"]), the outcome of every step
@@ -296,7 +311,8 @@ class Plan(object):
 class LLMPlanner(object):
     def __init__(self, backend, vocabulary, instructions):
         """
-        :param backend: object with complete(system_prompt, messages, schema), e.g. OpenAIBackend
+        :param backend: llm_client Backend: generate(system_prompt, messages, schema, schema_name), e.g. llm_client's
+            for_job("planner")
         :param vocabulary: Vocabulary of the environment
         :param instructions: text of the robot's instructions file, with {{placeholders}}
         """
@@ -311,16 +327,20 @@ class LLMPlanner(object):
         self.system_prompt = render_prompt(instructions, values)
 
     @classmethod
-    def from_settings(cls, settings=None):
+    def from_config(cls, job=None):
         """
-        Planner as configured in .env/llm.env, for the environment in ROBOT_ENV
+        The robot's planner: the model of llm_client's planner job (the bringup's parameters/llm/llm_client.yaml,
+        LLM_PROFILE for a test), the instructions of the bringup (or LLM_KNOWLEDGE_FILE), the environment in ROBOT_ENV
 
-        :param settings: Settings, default load_settings()
+        :param job: llm_client Job; default for_job("planner")
+        :raises llm_client.SettingsError: when the configuration is missing or wrong
+        :raises KnowledgeError: when the instructions file is missing
         """
-        settings = settings or load_settings()
-        instructions = find_knowledge_file(settings.knowledge_file).read_text()
-        rospy.loginfo("LLM planner: {}".format(settings.describe()))
-        return cls(create_backend(settings), load_vocabulary(), instructions)
+        forward_llm_client_logs()
+        job = job or for_job("planner")
+        instructions = find_knowledge_file(read_values()[0].get("LLM_KNOWLEDGE_FILE")).read_text()
+        rospy.loginfo("LLM planner: {}".format(job.describe()))
+        return cls(job, load_vocabulary(), instructions)
 
     def plan(self, command, follow_ups=(), history=(), memory=(), anchors=None):
         """
@@ -344,7 +364,7 @@ class LLMPlanner(object):
 
         # One correction: a plan that cannot be compiled is sent back once with the reason
         for attempt in range(2):
-            completion = self._backend.complete(self.system_prompt, messages, schema)
+            completion = self._backend.generate(self.system_prompt, messages, schema, schema_name="plan")
             completions.append(completion)
             try:
                 answer = json.loads(completion.text)
@@ -358,5 +378,6 @@ class LLMPlanner(object):
                                                          "Give a corrected plan.".format(e)}]
                 continue
 
-            rospy.loginfo("LLM planner: '{}' -> {} ({:.1f} s)".format(command, recipe, completion.latency))
+            rospy.loginfo("LLM planner: '{}' -> {} ({:.1f} s{})".format(
+                command, recipe, completion.latency, ", " + completion.profile if completion.profile else ""))
             return Plan(command, answer, recipe, completions)

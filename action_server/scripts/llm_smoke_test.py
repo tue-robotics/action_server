@@ -3,14 +3,16 @@
 Check the LLM task planner without a robot: send commands to the model and print the
 plan it makes and the recipe the action server would get.
 
-    llm_smoke_test.py --ping                one tiny request: are the key, the address and the model right?
+    llm_smoke_test.py --ping                one tiny request to the planner's model: are the address, the key and
+                                            the model right?
     llm_smoke_test.py                       a few built-in commands
     llm_smoke_test.py "bring me a pepsi"    your own commands
     llm_smoke_test.py --configure ...       also give every recipe to the action server's task manager, with the
                                             mock robot, and show whether it accepts it and which actions it adds
     llm_smoke_test.py --show-prompt         print the instructions and the schema; no request is made
 
-Needs the settings of .env/llm.env, see .env/README.md, and for everything but --ping also ROBOT_ENV.
+The model is llm_client's planner job: the bringup's parameters/llm/llm_client.yaml (ROBOT_BRINGUP_PATH), keys in
+llm_client's .env/llm.env; LLM_PROFILE=local or cloud chooses the profile. Everything but --ping also needs ROBOT_ENV.
 --configure also needs a running roscore.
 """
 import argparse
@@ -24,11 +26,12 @@ import sys
 # and the catkin workspace points at another checkout.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from llm_client import for_job  # noqa: E402
+from llm_client.settings import read_values  # noqa: E402
+
 from action_server.llm import BackendError, KnowledgeError, LLMPlanner, PlanError, SettingsError, \
-    load_settings, load_vocabulary  # noqa: E402
+    load_vocabulary  # noqa: E402
 from action_server.llm.knowledge import find_knowledge_file  # noqa: E402
-from action_server.llm.planner import create_backend  # noqa: E402
-from action_server.llm.settings import read_values  # noqa: E402
 
 COMMANDS = ["go to the kitchen",
             "bring me a coke from the dinner table",
@@ -42,7 +45,7 @@ COMMANDS = ["go to the kitchen",
 
 class Unconnected(object):
     """Stands in for the model when only the prompt is shown"""
-    def complete(self, system_prompt, messages, schema):
+    def generate(self, system_prompt, messages, schema, schema_name=None):
         raise BackendError("no request is made with --show-prompt")
 
 
@@ -99,10 +102,10 @@ def main():
 
     try:
         if args.ping:
-            settings = load_settings()
-            print("Settings: {}".format(settings.describe()))
+            job = for_job("planner")
+            print("Model: {}".format(job.describe()))
             try:
-                answer = create_backend(settings).ping()
+                answer = job.ping()
             except BackendError as e:
                 print("FAILED: {}".format(e))
                 return 1
@@ -117,10 +120,10 @@ def main():
             print("# Schema\n\n{}".format(json.dumps(planner.schema, indent=2)))
             return 0
 
-        settings = load_settings()
-        print("Settings: {}".format(settings.describe()))
+        job = for_job("planner")
+        print("Model: {}".format(job.describe()))
         print("ROBOT_ENV: {}\n".format(os.environ.get("ROBOT_ENV")))
-        planner = LLMPlanner.from_settings(settings)
+        planner = LLMPlanner.from_config(job)
     except (SettingsError, KnowledgeError) as e:
         print("Cannot start: {}".format(e))
         return 2

@@ -2,7 +2,7 @@
 *.idea
 *.swp
 
-# Local settings and keys; only the examples are committed (see .env/README.md)
+# Local settings and keys (the model settings and keys moved to llm_client; this keeps old local files out of git)
 .env/*
 !.env/*.example
 !.env/README.md
