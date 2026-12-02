@@ -34,8 +34,11 @@ def forward_llm_client_logs():
     """
     llm_client logs with the standard logging module (it has no ROS); in a node those records would only reach the
     node's log file. This sends them to rospy: a fallback from the cloud, and every request when the configuration
-    has logging: true.
+    has logging: true. Only in a node: a script without one (llm_replan_test.py) keeps Python's own warnings on
+    stderr, which its quieting of the rosout logger does not hide.
     """
+    if not rospy.core.is_initialized():
+        return
     logger = logging.getLogger("llm_client")
     if not any(isinstance(handler, _RospyHandler) for handler in logger.handlers):
         logger.addHandler(_RospyHandler())

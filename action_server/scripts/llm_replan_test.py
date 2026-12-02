@@ -26,6 +26,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from action_server_msgs.msg import EntityRef, Fact, Holding, StepOutcome  # noqa: E402
 
+from llm_client import for_job  # noqa: E402
+
 from action_server.llm import Anchors, BackendError, ExecutedTask, LLMPlanner, PlanError, RememberedCommand, \
     describe_request  # noqa: E402
 
@@ -366,8 +368,10 @@ def main():
                                                                 memory=memory)))
         return 0
 
-    planner = LLMPlanner.from_config()
-    failures = 0
+    job = for_job("planner")
+    planner = LLMPlanner.from_config(job)
+    print("Model: {}\n".format(job.describe()))
+    failures = fallbacks = 0
     for case in cases:
         name, command, tries, held, check = case[:5]
         for run in range(args.repeat):
@@ -376,8 +380,10 @@ def main():
                 plan = planner.plan(command, history=request_of(command, tries, held, anchors), memory=memory,
                                     anchors=anchors)
                 answer, problems = plan.answer, check(plan.answer)
+                others = {c.profile for c in plan.completions} - {job.profile}
             except (BackendError, PlanError) as e:
-                answer, problems = {}, ["{}: {}".format(type(e).__name__, e)]
+                answer, problems, others = {}, ["{}: {}".format(type(e).__name__, e)], set()
+            fallbacks += bool(others)
             failures += bool(problems)
             print("{} {}{}".format("FAIL" if problems else "pass", name,
                                    " ({}/{})".format(run + 1, args.repeat) if args.repeat > 1 else ""))
@@ -387,9 +393,15 @@ def main():
             print("     reply: {}".format(answer.get("reply")))
             for problem in problems:
                 print("     ! " + problem)
+            if others:
+                print("     ! answered by the {} profile, not {} (fallback)".format(
+                    ", ".join(sorted(others)), job.profile))
             sys.stdout.flush()
     total = len(cases) * args.repeat
     print("\n{} of {} answers sensible".format(total - failures, total))
+    if fallbacks:
+        print("{} of them came from another profile than {}: not a measure of that model".format(
+            fallbacks, job.profile))
     return 1 if failures else 0
 
 

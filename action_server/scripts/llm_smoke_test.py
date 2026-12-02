@@ -160,7 +160,9 @@ def main():
             verdict = configure(plan.recipe)
             failures += verdict.startswith(("CRASHED", "REJECTED"))
             print("  action server: {}".format(verdict))
-        print("  {:.1f} s, {} tokens, {} request(s)\n".format(plan.latency, tokens, len(plan.completions)))
+        profiles = ", ".join(sorted({str(c.profile) for c in plan.completions}))
+        print("  {:.1f} s, {} tokens, {} request(s), profile {}\n".format(
+            plan.latency, tokens, len(plan.completions), profiles))
 
     return 1 if failures else 0
 

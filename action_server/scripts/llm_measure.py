@@ -15,6 +15,7 @@ reported apart: the server has nothing cached yet. Needs ROBOT_ENV (the planner'
 import argparse
 import json
 import os
+from contextlib import nullcontext
 import statistics
 import subprocess
 import sys
@@ -24,11 +25,11 @@ import time
 # Use the code of the checkout this script is in, also when that is a git worktree
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from llm_client import BackendError, for_job  # noqa: E402
+from llm_client import SettingsError, for_job  # noqa: E402
 from llm_client.settings import read_values  # noqa: E402
 
 from action_server.llm import LLMPlanner, describe_request, load_vocabulary  # noqa: E402
-from action_server.llm.knowledge import find_knowledge_file  # noqa: E402
+from action_server.llm.knowledge import KnowledgeError, find_knowledge_file  # noqa: E402
 
 COMMAND = "bring me a coke from the dinner table and then tell me a joke"
 VLM_INSTRUCTIONS = "You answer questions about camera images for a household robot, briefly."
@@ -76,12 +77,16 @@ def gpu_memory():
     """
     try:
         used, total = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"], text=True
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
         ).splitlines()[0].split(",")
         apps = subprocess.check_output(
-            ["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"], text=True
+            ["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
         )
-    except (OSError, subprocess.CalledProcessError, ValueError, IndexError):
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None, None, []
     processes = []
     for line in apps.splitlines():
@@ -111,20 +116,26 @@ def requests_of(jobs, args):
     :return: dict job name -> (description of the job's model, function)
     """
     found = {}
+    # One variable per job: a function reads its variables when it runs, so shared names would send every request to
+    # the last job made
     if "planner" in jobs:
-        job = for_job("planner")
+        planner_job = for_job("planner")
         instructions = find_knowledge_file(read_values()[0].get("LLM_KNOWLEDGE_FILE")).read_text()
-        planner = LLMPlanner(job, load_vocabulary(), instructions)
-        messages = [{"role": "user", "content": describe_request(args.command)}]
+        planner = LLMPlanner(planner_job, load_vocabulary(), instructions)
+        planner_messages = [{"role": "user", "content": describe_request(args.command)}]
         found["planner"] = (
-            job.describe(),
-            lambda: job.generate(planner.system_prompt, messages, planner.schema, schema_name="plan"),
+            planner_job.describe(),
+            lambda: planner_job.generate(planner.system_prompt, planner_messages, planner.schema, schema_name="plan"),
         )
     if "vlm" in jobs:
-        job = for_job("vlm")
-        image = open(args.image, "rb").read() if args.image else test_image()
-        messages = [{"role": "user", "content": args.question}]
-        found["vlm"] = (job.describe(), lambda: job.generate(VLM_INSTRUCTIONS, messages, VLM_SCHEMA, images=[image]))
+        vlm_job = for_job("vlm")
+        with open(args.image, "rb") if args.image else nullcontext() as image_file:
+            image = image_file.read() if image_file else test_image()
+        vlm_messages = [{"role": "user", "content": args.question}]
+        found["vlm"] = (
+            vlm_job.describe(),
+            lambda: vlm_job.generate(VLM_INSTRUCTIONS, vlm_messages, VLM_SCHEMA, images=[image]),
+        )
     return found
 
 
@@ -175,8 +186,8 @@ def run(send, rounds, failures):
     for _ in range(rounds):
         try:
             records.append(record(send()))
-        except BackendError as e:
-            failures.append(str(e))
+        except Exception as e:  # also in a thread of the together-phase, where an uncaught error would only end it
+            failures.append("{}: {}".format(type(e).__name__, e))
     return records
 
 
@@ -190,7 +201,11 @@ def main():
     parser.add_argument("--output", help="write every measurement to this JSON file")
     args = parser.parse_args()
 
-    requests = requests_of(args.jobs, args)
+    try:
+        requests = requests_of(args.jobs, args)
+    except (SettingsError, KnowledgeError, OSError) as e:
+        print("Cannot start: {}: {}".format(type(e).__name__, e))
+        return 2
     used, total, processes = gpu_memory()
     results = {"jobs": {name: description for name, (description, _) in requests.items()}, "gpu_before": {
         "used_mib": used, "total_mib": total, "processes": processes}}  # fmt: skip
@@ -224,8 +239,9 @@ def main():
     used, total, processes = gpu_memory()
     results["gpu_peak_mib"] = gpu.peak
     results["failures"] = failures
-    print("\nGPU peak while measuring: {} of {} MiB; after: {}".format(
-        gpu.peak, total, ", ".join("{} {} MiB".format(n, m) for n, m in processes) or "no processes"))
+    print("\nGPU peak while measuring: {}; after: {}".format(
+        "{} of {} MiB".format(gpu.peak, total) if total else "unknown (no nvidia-smi)",
+        ", ".join("{} {} MiB".format(n, m) for n, m in processes) or "no processes"))
     for failure in failures:
         print("FAILED: {}".format(failure))
     if args.output:
