@@ -143,6 +143,33 @@ class TestActionReasons(unittest.TestCase):
         self.assertTrue(result.succeeded)
         self.assertEqual(["apple-3"], [e.id for e in result.entities])
 
+    def test_find_a_described_person_says_what_the_search_could_not_check(self):
+        """The VLM could not tell the garment of the person found: the result and HERO say so (KNOWN_ISSUES #28)"""
+        from robot_smach_states.util.designators import VariableDesignator
+
+        for unchecked, before, said in [(["garment"], [], "I could not check their garment."),
+                                        ([], [], ""),
+                                        (["garment"], ["garment"], "")]:  # already said before the search
+            action = find.Find()
+            action._semantics = SimpleNamespace(object=SimpleNamespace(type="person", id=None, category=None),
+                                                source_location=SimpleNamespace(id="kitchen"))
+            found = SimpleNamespace(uuid="person-7", etype="person")
+            action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=found))
+            action._unchecked_while_searching = VariableDesignator({"person-7": unchecked}, resolve_type=dict)
+            action._unchecked_attributes = before
+            action._point_at_person = mock.Mock()
+            action._navigation_state_machine = _machine("arrived")
+            action._find_state_machines = [_machine("found")]
+            self.robot = mock.MagicMock()
+            result = self._run(action)
+            self.assertTrue(result.succeeded)
+            self.assertIn("I found a person at the kitchen.", result.message)
+            if said:
+                self.assertIn(said, result.message)
+                self.robot.speech.speak.assert_any_call(said)
+            else:
+                self.assertNotIn("could not check", result.message)
+
     def test_find_says_whether_it_found_the_object_seen_before(self):
         """An anchor (3f): the world model kept the id only when this look saw that object again"""
         for found_id, said in [("apple-3", "I found the apple I saw before"),
@@ -337,6 +364,14 @@ class FakeTaskManager(object):
 @mock.patch("action_server.server.actionlib.SimpleActionServer")
 class TestServer(unittest.TestCase):
     GOAL = SimpleNamespace(recipe='{"actions": [{"action": "find"}]}')
+
+    def test_a_wrong_attribute_source_configuration_stops_the_server_at_start(self, *_):
+        from action_server.server import Server
+
+        perception = SimpleNamespace(person_attribute_sources={"garment": "clip"})
+        robot = SimpleNamespace(robot_name="hero", _arms={}, perception=perception)
+        with self.assertRaisesRegex(ValueError, "Unknown attribute source 'clip'"):
+            Server(robot)
 
     def _server(self, task_manager, held=None):
         from action_server.server import Server

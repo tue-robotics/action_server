@@ -7,6 +7,7 @@ import action_server_msgs.msg
 import actionlib
 import rospy
 from action_server_msgs.srv import GetActions, GetActionsResponse
+from robot_smach_states.util.attribute_sources import person_attribute_sources
 
 from .action_factory import class_name_camelcase_to_dashes
 from .actions.action import ConfigurationResult
@@ -41,8 +42,14 @@ class Server(object):
         """
         :param robot: robot_skills.Robot
         :param step_time_limits: {action: seconds} replacing default time limits (step_limits.STEP_TIME_LIMITS)
+        :raises ValueError: when the robot's person_attribute_sources name an unknown source or attribute
         """
         self._robot = robot
+        # Who judges the person attributes is the robot's configuration (skills.yaml): a wrong one stops the server
+        # here, at start, instead of the first task that describes a person
+        sources = person_attribute_sources(robot)
+        rospy.loginfo("Person attributes judged by: {}".format(
+            ", ".join("{} {}".format(a, s.name) for a, s in sorted(sources.items()))))
         self._task_manager = TaskManager(self._robot)
         self._step_time_limits = dict(step_time_limits or {})
         #: Why the server stops the running task: CANCELLED or TIMEOUT; None while nobody stopped it

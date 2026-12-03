@@ -2,48 +2,17 @@
 Turns a command in natural language into a recipe for the action server, with a language model.
 """
 import json
-import logging
 import re
 from collections import namedtuple
 
 import rospy
 from llm_client import for_job
 from llm_client.settings import read_values
+from robot_skills.util.llm_logs import forward_llm_client_logs
 
 from .knowledge import describe_vocabulary, find_knowledge_file, load_vocabulary, render_prompt
 from .schema import PlanError, SAY_KEYWORDS, STATUS_OK, build_plan_schema, compile_plan, describe_actions, \
     describe_person_attributes
-
-
-class _RospyHandler(logging.Handler):
-    """Gives the records of a Python logger to rospy, so they reach the screen and /rosout"""
-
-    def emit(self, record):
-        message = self.format(record)
-        if record.levelno >= logging.ERROR:
-            rospy.logerr(message)
-        elif record.levelno >= logging.WARNING:
-            rospy.logwarn(message)
-        elif record.levelno >= logging.INFO:
-            rospy.loginfo(message)
-        else:
-            rospy.logdebug(message)
-
-
-def forward_llm_client_logs():
-    """
-    llm_client logs with the standard logging module (it has no ROS); in a node those records would only reach the
-    node's log file. This sends them to rospy: a fallback from the cloud, and every request when the configuration
-    has logging: true. Only in a node: a script without one (llm_replan_test.py) keeps Python's own warnings on
-    stderr, which its quieting of the rosout logger does not hide.
-    """
-    if not rospy.core.is_initialized():
-        return
-    logger = logging.getLogger("llm_client")
-    if not any(isinstance(handler, _RospyHandler) for handler in logger.handlers):
-        logger.addHandler(_RospyHandler())
-        logger.setLevel(logging.INFO)
-        logger.propagate = False
 
 
 #: A task of the command that ran: the steps the model planned for it (Plan.answer["steps"]), the outcome of every step

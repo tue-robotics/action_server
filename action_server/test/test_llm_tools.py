@@ -1,7 +1,6 @@
 """The LLM tools around the planner: the measurement script and the log forwarding (end-of-L1 review, 2026-12-02)"""
 
 import importlib.util
-import logging
 import os
 import tempfile
 import unittest
@@ -9,7 +8,6 @@ from types import SimpleNamespace
 
 from llm_client import Completion
 
-from action_server.llm.planner import _RospyHandler, forward_llm_client_logs
 
 MEASURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "llm_measure.py")
 
@@ -66,14 +64,6 @@ class TestMeasure(unittest.TestCase):
                          (describe_prompt, describe_schema, describe_image))  # fmt: skip
         self.assertIn("- type (which object of the list it is): coke", describe_text)
         self.assertEqual({0.1}, {c.latency for c in completions.values()})
-
-
-class TestLogForwarding(unittest.TestCase):
-    def test_outside_a_node_llm_client_keeps_python_warnings(self):
-        logger = logging.getLogger("llm_client")
-        forward_llm_client_logs()  # no rospy.init_node in a unit test
-        self.assertFalse(any(isinstance(h, _RospyHandler) for h in logger.handlers))
-        self.assertTrue(logger.propagate)
 
 
 PHOTO_TEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "vlm_photo_test.py")

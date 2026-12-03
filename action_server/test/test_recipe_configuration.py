@@ -71,8 +71,9 @@ def _hold(robot, holding):
         robot.ed._dynamic_entities[entity.uuid] = entity
 
 
-def _configure_in_child(robot, recipe, queue, holding=None):
+def _configure_in_child(robot, recipe, queue, holding=None, attribute_sources=None):
     _hold(robot, holding)  # in the child process only: every recipe starts from its own arms
+    robot.perception.person_attribute_sources = attribute_sources or {}  # as skills.yaml would set them
     task_manager = TaskManager(robot=robot)
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
@@ -83,25 +84,29 @@ def _configure_in_child(robot, recipe, queue, holding=None):
                        "steps": [action.recipe_step for action in task_manager._action_sequence],
                        "unconfigured_step": task_manager.unconfigured_step,
                        "person_searches": [_person_search(action) for action in task_manager._action_sequence
-                                           if _person_search(action)]})
+                                           if _person_search(action)],
+                       "unchecked_attributes": [action._unchecked_attributes for action in task_manager._action_sequence
+                                                if _person_search(action)]})
         except Exception as e:  # a crash is a result too
             queue.put({"succeeded": False, "missing_field": "", "message": "crashed: {}: {}".format(
                 type(e).__name__, e), "chain": []})
 
 
-def configure(recipe, holding=None):
+def configure(recipe, holding=None, attribute_sources=None):
     """
     Configure a recipe (the list of actions) on the mock robot.
 
     Example: configure([{"action": "pick-up", "object": {"type": "coke"}, "source-location": {"id": "dinner_table"}}])
     gives {"succeeded": True, "missing_field": "", "message": "", "chain": ["Find", "PickUp"]}.
 
+    :param holding: what the arms hold before the task, {arm name: object type}
+    :param attribute_sources: the robot's person_attribute_sources (skills.yaml), e.g. {"garment": "vlm"}; None: none
     :return: dict with succeeded, missing_field (e.g. "[0].source-location"), message and chain (the action names),
         or HANG when the task manager did not finish within TIME_LIMIT
     """
     robot = _robot()
     queue = _FORK.Queue()
-    child = _FORK.Process(target=_configure_in_child, args=(robot, recipe, queue, holding))
+    child = _FORK.Process(target=_configure_in_child, args=(robot, recipe, queue, holding, attribute_sources))
     child.start()
     child.join(TIME_LIMIT)
     if child.is_alive():
@@ -453,6 +458,22 @@ class TestDescribedPeople(RecipeTestCase):
         target = dict(self.WAVING, location=room("living_room"))
         self.assertSearch([{"action": "navigate-to", "target-location": target}],
                           ["Find", "NavigateTo"], [({"gesture": "waving"}, "FindFirstPerson")])
+
+    def test_an_attribute_no_source_of_the_robot_judges_is_said_to_be_unchecked(self):
+        """The unchecked attributes follow the robot's sources (skills.yaml), not a fixed list (37k, 37s)"""
+        recipe = [{"action": "find", "object": {"type": "person", "attributes": {"gesture": "waving",
+                                                                                "garment": "jacket"}},
+                   "source-location": room("kitchen")}]  # fmt: skip
+        self.assertEqual([["garment"]], configure(recipe)["unchecked_attributes"])  # the people pipeline only
+        self.assertEqual([[]], configure(recipe, attribute_sources={"garment": "vlm"})["unchecked_attributes"])
+        everything_vlm = {"gesture": "vlm", "pose": "vlm", "clothing_color": "vlm", "garment": "vlm"}
+        self.assertEqual([[]], configure(recipe, attribute_sources=everything_vlm)["unchecked_attributes"])
+
+    def test_a_wrong_source_configuration_does_not_configure(self):
+        recipe = [{"action": "find", "object": self.WAVING, "source-location": room("kitchen")}]
+        result = configure(recipe, attribute_sources={"gesture": "clip"})
+        self.assertFalse(result["succeeded"])
+        self.assertIn("Unknown attribute source 'clip'", result["message"])
 
 
 class TestGrammarRecipes(RecipeTestCase):

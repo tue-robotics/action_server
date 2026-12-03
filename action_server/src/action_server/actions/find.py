@@ -6,7 +6,7 @@ from ed.entity import Entity
 from robot_smach_states.human_interaction import FindPersonInRoom
 from robot_smach_states.navigation import Find as StatesFind, NavigateToWaypoint
 from robot_smach_states.util.designators import EdEntityDesignator, VariableDesignator
-from robot_smach_states.util.entity_descriptions import UNCHECKABLE_PERSON_ATTRIBUTES
+from robot_smach_states.util.attribute_sources import person_attribute_sources, unjudgeable_attributes
 from .action import Action, ConfigurationData
 from ..facts import Fact
 from ..outcomes import NOT_FOUND, UNREACHABLE, entity_ref
@@ -143,12 +143,15 @@ class Find(Action):
                 discard_other_labels = False
             else:
                 discard_other_labels = True
-            self._unchecked_attributes = [a for a in (attributes or {}) if a in UNCHECKABLE_PERSON_ATTRIBUTES]
+            self._unchecked_attributes = unjudgeable_attributes(attributes, person_attribute_sources(robot))
             self._found_entity_designator = VariableDesignator(resolve_type=Entity)
+            # Per found person, the attributes the search could not check (the VLM could not tell), to say so
+            self._unchecked_while_searching = VariableDesignator({}, resolve_type=dict)
             self._find_state_machines = [
                 FindPersonInRoom(robot, self._semantics.source_location.id, self._semantics.object.id,
                                  discard_other_labels, self._found_entity_designator.writeable,
-                                 attributes=attributes)]
+                                 attributes=attributes,
+                                 unchecked_attributes_designator=self._unchecked_while_searching.writeable)]
             self._config_result.context['location'] = {
                 'designator': EdEntityDesignator(self._robot, uuid=self._semantics.source_location.id)
             }
@@ -236,6 +239,22 @@ class Find(Action):
             return found.etype
         return self._semantics.object.type if self._semantics.object.type else self._semantics.object.category
 
+    def _not_checked_sentence(self):
+        """
+        What the search could not check of the person it found, as a sentence for the result; "" when it checked all.
+
+        Example: the VLM could not tell the garment -> " I could not check their garment. "
+        """
+        found = self._found_entity_designator.resolve() if self._found_entity_designator else None
+        designator = getattr(self, "_unchecked_while_searching", None)
+        unchecked = (designator.resolve() or {}).get(found.uuid, []) if found is not None and designator else []
+        unchecked = [a for a in unchecked if a not in getattr(self, "_unchecked_attributes", [])]  # said before
+        if not unchecked:
+            return ""
+        sentence = "I could not check their {}.".format(" or ".join(a.replace("_", " ") for a in unchecked))
+        self._robot.speech.speak(sentence)
+        return " {} ".format(sentence)
+
     def _start(self):
         unchecked = getattr(self, "_unchecked_attributes", [])
         if unchecked:
@@ -263,6 +282,7 @@ class Find(Action):
                             self._execute_result.message = " I found a person at the {}. ".format(location)
                         else:
                             self._execute_result.message = " I found a person. "
+                        self._execute_result.message += self._not_checked_sentence()
                     self._point_at_person(self._found_entity_designator.resolve())
                     self._navigation_state_machine.execute()
                     self._robot.speech.speak("Hi there!")
