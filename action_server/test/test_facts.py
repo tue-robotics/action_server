@@ -29,17 +29,39 @@ from action_server.facts import FALSE, TRUE, UNKNOWN, Fact, check_fact  # noqa: 
 APPLE = SimpleNamespace(uuid="apple-3", etype="apple")
 
 
-def robot_with_arm(holds=None, senses=GripperMeasurement.HOLDING, entity_in_world_model=True):
+def furniture(uuid, etype="furniture"):
+    """A furniture entity 1 m in front of the map origin, 0.8 m high, as ED gives it"""
+    import PyKDL as kdl
+    import rospy
+    from ed.entity import Entity
+    from ed.shape import RightPrism
+
+    hull = [kdl.Vector(-0.3, -0.3, 0), kdl.Vector(0.3, -0.3, 0), kdl.Vector(0.3, 0.3, 0), kdl.Vector(-0.3, 0.3, 0)]
+    return Entity(uuid, etype, "map", kdl.Frame(kdl.Vector(1, 0, 0)), RightPrism(hull, 0.0, 0.8), {}, ["furniture"],
+                  rospy.Time(0))  # fmt: skip
+
+
+def robot_with_arm(holds=None, senses=GripperMeasurement.HOLDING, entity_in_world_model=True, vlm_checks=None):
     """
     A fake robot "hero" with one arm "arm_center" that records `holds` and whose sensors tell `senses`
-    (GripperMeasurement.HOLDING, EMPTY or UNKNOWN; None for an arm that cannot sense a grasp at all)
+    (GripperMeasurement.HOLDING, EMPTY or UNKNOWN; None for an arm that cannot sense a grasp at all). With vlm_checks
+    ({statement: "yes" | "no"}) it also has a head and Mockbot's VLM, and a dishwasher in its world model.
     """
     arm = SimpleNamespace(gripper=SimpleNamespace(occupied_by=holds))
     if senses is not None:
         arm.sensed_holding = lambda: senses
     public_arm = SimpleNamespace(_arm=arm)
-    return SimpleNamespace(robot_name="hero", _arms={"arm_center": arm}, get_arm=mock.Mock(return_value=public_arm),
-                           ed=SimpleNamespace(get_entity=lambda uuid: APPLE if entity_in_world_model else None))
+    entities = {"apple-3": APPLE, "dishwasher": furniture("dishwasher", "dishwasher")}
+    robot = SimpleNamespace(robot_name="hero", _arms={"arm_center": arm}, get_arm=mock.Mock(return_value=public_arm),
+                            ed=SimpleNamespace(get_entity=lambda uuid: entities.get(uuid) if entity_in_world_model
+                                               else None))  # fmt: skip
+    if vlm_checks is not None:
+        from robot_skills.mockbot import Vlm
+
+        robot.head = mock.Mock()
+        robot.vlm = Vlm("hero", None)
+        robot.vlm.checks = dict(vlm_checks)
+    return robot
 
 
 class TestFact(unittest.TestCase):
@@ -88,7 +110,7 @@ class TestChecks(unittest.TestCase):
         self.assertEqual(TRUE, check_fact(Fact("robot-at", "dinner_table"), robot_with_arm()))
 
     def test_a_fact_without_a_check_or_a_check_that_fails_is_unknown(self):
-        self.assertEqual(UNKNOWN, check_fact(Fact("open", "dishwasher"), robot_with_arm()))
+        self.assertEqual(UNKNOWN, check_fact(Fact("on", "apple-3", "dinner_table"), robot_with_arm()))
         broken = SimpleNamespace(_arms={}, ed=SimpleNamespace(get_entity=mock.Mock(side_effect=IOError("no ED"))))
         self.assertEqual(UNKNOWN, check_fact(Fact("at", "apple-3", "dinner_table"), broken))
 
@@ -210,6 +232,51 @@ class OneStepTaskManager(object):
         self.clear()
 
 
+class TestVlmFacts(unittest.TestCase):
+    """Facts the robot's VLM judges (LLM_PLANNING_DISCUSSION.md 37l): (open ?entity)"""
+
+    OPEN = Fact("open", "dishwasher")
+
+    def test_the_vlms_answer_is_the_facts_state(self):
+        for answer, state in [("yes", TRUE), ("no", FALSE)]:
+            robot = robot_with_arm(vlm_checks={"the dishwasher is open": answer})
+            self.assertEqual(state, check_fact(self.OPEN, robot))
+        self.assertEqual(UNKNOWN, check_fact(self.OPEN, robot_with_arm(vlm_checks={})))  # the VLM cannot tell
+
+    def test_the_robot_looks_at_the_entity_then_asks_about_it(self):
+        robot = robot_with_arm(vlm_checks={"the dishwasher is open": "yes"})
+        order, answer = [], robot.vlm.check.side_effect
+        robot.head.look_at_point.side_effect = lambda *args, **kwargs: order.append("look")
+        robot.head.wait_for_motion_done.side_effect = lambda *args, **kwargs: order.append("wait")
+        robot.vlm.check.side_effect = lambda *args, **kwargs: order.append("check") or answer(*args, **kwargs)
+        self.assertEqual(TRUE, check_fact(self.OPEN, robot))
+        self.assertEqual(["look", "wait", "check"], order)
+        looked_at = robot.head.look_at_point.call_args[0][0]
+        self.assertEqual(((1.0, 0.0, 0.4), "map"), (tuple(looked_at.vector), looked_at.header.frame_id))  # its middle
+        statement, entity = robot.vlm.check.call_args[0]
+        self.assertEqual(("the dishwasher is open", "dishwasher"), (statement, entity.uuid))
+
+    def test_an_entity_the_world_model_lacks_is_asked_about_by_its_name_in_the_whole_image(self):
+        robot = robot_with_arm(entity_in_world_model=False, vlm_checks={"the dishwasher is open": "no"})
+        self.assertEqual(FALSE, check_fact(self.OPEN, robot))
+        robot.head.look_at_point.assert_not_called()
+        self.assertEqual(("the dishwasher is open", None), robot.vlm.check.call_args[0])
+
+    def test_furniture_is_named_by_its_id(self):
+        robot = robot_with_arm(vlm_checks={"the kitchen cabinet is open": "yes"})
+        robot.ed = SimpleNamespace(get_entity=lambda uuid: furniture("kitchen_cabinet"))
+        self.assertEqual(TRUE, check_fact(Fact("open", "kitchen_cabinet"), robot))
+
+    def test_a_robot_without_a_vlm_cannot_tell(self):
+        self.assertEqual(UNKNOWN, check_fact(self.OPEN, robot_with_arm()))
+
+    def test_every_vlm_fact_has_a_check_and_a_sentence_when_false(self):
+        for predicate in facts.VLM_STATEMENTS:
+            self.assertIn(predicate, facts.CHECKS)
+            self.assertIn(predicate, facts.FALSE_EFFECT_SENTENCES)
+        self.assertEqual(set(facts.CHECKS), set(facts.FALSE_EFFECT_SENTENCES))
+
+
 @mock.patch("action_server.server.rospy.Service")
 @mock.patch("action_server.server.actionlib.SimpleActionServer")
 class TestJudgingByEffects(unittest.TestCase):
@@ -240,6 +307,15 @@ class TestJudgingByEffects(unittest.TestCase):
         self.assertTrue(outcome.succeeded)
         self.assertEqual([("holding", UNKNOWN)], [(e.predicate, e.state) for e in outcome.effects])
         self.assertEqual(["apple-3"], [h.entity.id for h in held])
+
+    def test_a_vlm_fact_found_false_fails_the_step(self, *_):
+        """A step that promised (open dishwasher) fails when the VLM sees it closed; unknown leaves it standing"""
+        opened = Fact("open", "dishwasher")
+        outcome, _ = self._run([opened], "set_aborted", vlm_checks={"the dishwasher is open": "no"})
+        self.assertEqual((False, facts.FALSE_EFFECT_SENTENCES["open"]), (outcome.succeeded, outcome.message))
+        self.assertEqual([("open", FALSE)], [(e.predicate, e.state) for e in outcome.effects])
+        outcome, _ = self._run([opened], "set_succeeded", vlm_checks={})
+        self.assertEqual([("open", UNKNOWN)], [(e.predicate, e.state) for e in outcome.effects])
 
     def test_true_effects_are_listed(self, *_):
         outcome, _ = self._run([self.HOLDING], "set_succeeded")

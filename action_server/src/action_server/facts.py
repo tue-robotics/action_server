@@ -16,6 +16,9 @@ Predicates and the evidence each is checked with:
     (robot-at ?place)       the navigation arrived, which since increment 3b means the local planner reached its goal;
                             not checked a second time
     (at ?entity ?place)     the entity is in the world model
+    (open ?entity)          the robot looks at the entity and asks its vision-language model whether "the <entity> is
+                            open" (robot.vlm.check; LLM_PLANNING_DISCUSSION.md 37l): yes TRUE, no FALSE, unknown or a
+                            robot without a VLM UNKNOWN. Facts the VLM judges are listed in VLM_STATEMENTS.
 
 The names follow PDDL (`hand-empty` as in the classic blocks world), so that a PDDL planner can use the same facts
 later (order of work, item 7). Nothing here depends on a particular robot: what a robot can sense comes from its
@@ -23,8 +26,11 @@ robot_skills parts, and a robot that cannot tell gives UNKNOWN.
 """
 from collections import namedtuple
 
+import PyKDL as kdl
 import rospy
 from action_server_msgs.msg import Fact as FactMsg
+from pykdl_ros import VectorStamped
+from robot_skills import vlm
 from robot_skills.arm.grasp_sensor import GripperMeasurement
 
 UNKNOWN = FactMsg.STATE_UNKNOWN
@@ -39,7 +45,19 @@ FALSE_EFFECT_SENTENCES = {
     "hand-empty": "I tried to let go of it, but I am still holding it.",
     "robot-at": "I did not get there.",
     "at": "What I found is no longer there.",
+    "open": "I see that it is not open.",
 }
+
+#: The facts a vision-language model judges, as the statement it is asked: predicate -> statement, with {0}, {1}, ...
+#: the names of the fact's arguments (the entity's type, or for furniture its name). A new predicate the VLM can
+#: judge is one line here. The first argument is the entity the robot looks at and the statement is about.
+VLM_STATEMENTS = {
+    "open": "the {0} is open",
+}
+#: Types that say too little to name an entity in a statement: its id is used instead
+GENERIC_TYPES = ("furniture", "object", "unknown")
+#: Seconds the head may take to look at the entity before the VLM is asked
+LOOK_TIMEOUT = 3.0
 
 
 class Fact(namedtuple("Fact", ["predicate", "arguments"])):
@@ -128,6 +146,64 @@ def check_at(robot, entity_id, place):
     return TRUE if robot.ed.get_entity(uuid=entity_id) is not None else FALSE
 
 
+def entity_name(entity, entity_id):
+    """
+    How a statement names an entity: its type ("dishwasher" for dishwasher-2), or its id when the world model has no
+    type or only a generic one (furniture: "kitchen cabinet"), with underscores as spaces.
+
+    >>> from types import SimpleNamespace
+    >>> entity_name(SimpleNamespace(etype="dish_washer"), "dw-2")
+    'dish washer'
+    >>> entity_name(SimpleNamespace(etype="furniture"), "kitchen_cabinet"), entity_name(None, "door_1")
+    ('kitchen cabinet', 'door 1')
+    """
+    etype = getattr(entity, "etype", None) if entity is not None else None
+    if not etype or etype in GENERIC_TYPES:
+        etype = entity_id
+    return str(etype).replace("_", " ")
+
+
+def check_by_vlm(robot, predicate, *entity_ids):
+    """
+    A fact of VLM_STATEMENTS: the robot looks at the first entity and asks its vision-language model whether the
+    statement holds (robot.vlm.check, the entity's box shown with its surroundings, or the whole image).
+
+    Example: check_by_vlm(hero, "open", "dishwasher") asks "the dishwasher is open" -> TRUE when the VLM answers yes
+
+    :return: TRUE (yes), FALSE (no), or UNKNOWN (the VLM cannot tell or could not be asked, or the robot has no VLM)
+    """
+    vlm_part = getattr(robot, "vlm", None)
+    if vlm_part is None:
+        return UNKNOWN
+    entities = [robot.ed.get_entity(uuid=entity_id) for entity_id in entity_ids]
+    statement = VLM_STATEMENTS[predicate].format(*[entity_name(e, i) for e, i in zip(entities, entity_ids)])
+    subject = entities[0] if entities else None
+    if subject is not None:
+        _look_at(robot, subject)
+    result = vlm_part.check(statement, subject)
+    rospy.loginfo("Fact ({} {}): the VLM answers {} to '{}'{}".format(
+        predicate, " ".join(entity_ids), result.answer, statement,
+        " ({})".format(result.failure) if result.failure else ""))  # fmt: skip
+    return {vlm.YES: TRUE, vlm.NO: FALSE}.get(result.answer, UNKNOWN)
+
+
+def _look_at(robot, entity):
+    """Turn the head to the middle of the entity's shape (its pose when it has no shape) and wait until it is there"""
+    shape = getattr(entity, "shape", None)
+    height = (shape.z_min + shape.z_max) / 2.0 if shape is not None else 0.0
+    centre = entity.pose.frame * kdl.Vector(0, 0, height)
+    robot.head.look_at_point(VectorStamped(centre, rospy.Time(0), entity.pose.header.frame_id), timeout=LOOK_TIMEOUT)
+    robot.head.wait_for_motion_done(timeout=LOOK_TIMEOUT)
+
+
+def _vlm_check(predicate):
+    def check(robot, *entity_ids):
+        return check_by_vlm(robot, predicate, *entity_ids)
+
+    check.__doc__ = "({} ...): {}".format(predicate, check_by_vlm.__doc__.strip().splitlines()[0])
+    return check
+
+
 #: The check of each predicate: function(robot, *arguments) -> TRUE, FALSE or UNKNOWN
 CHECKS = {
     "holding": check_holding,
@@ -135,6 +211,7 @@ CHECKS = {
     "robot-at": check_robot_at,
     "at": check_at,
 }
+CHECKS.update({predicate: _vlm_check(predicate) for predicate in VLM_STATEMENTS})
 
 
 def forget_held_entity(robot, arm_name, entity_id):
