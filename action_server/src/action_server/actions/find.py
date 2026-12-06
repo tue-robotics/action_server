@@ -6,6 +6,7 @@ from ed.entity import Entity
 from robot_smach_states.human_interaction import FindPersonInRoom
 from robot_smach_states.navigation import Find as StatesFind, NavigateToWaypoint
 from robot_smach_states.util.designators import EdEntityDesignator, VariableDesignator
+from robot_smach_states.util.entity_descriptions import spoken_name
 from robot_smach_states.util.attribute_sources import person_attribute_sources, unjudgeable_attributes
 from .action import Action, ConfigurationData
 from ..facts import Fact
@@ -234,11 +235,10 @@ class Find(Action):
         return self._semantics.object.id or None
 
     def _found_name(self):
-        """What HERO found: the type of the found entity ("apple"), else the description ("a food")"""
+        """What HERO found: the name of the found entity ("apple", spoken_name), else the description ("food")"""
         found = self._found_entity_designator.resolve() if self._found_entity_designator else None
-        if found is not None and getattr(found, "etype", None):
-            return found.etype
-        return self._semantics.object.type if self._semantics.object.type else self._semantics.object.category
+        name = spoken_name(found, self._knowledge) if found is not None else None
+        return name or self._semantics.object.type or self._semantics.object.category
 
     def _not_checked_sentence(self):
         """

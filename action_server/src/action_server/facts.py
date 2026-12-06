@@ -16,9 +16,10 @@ Predicates and the evidence each is checked with:
     (robot-at ?place)       the navigation arrived, which since increment 3b means the local planner reached its goal;
                             not checked a second time
     (at ?entity ?place)     the entity is in the world model
-    (open ?entity)          the robot looks at the entity and asks its vision-language model "is the <entity> open?"
-                            (robot.vlm.check; LLM_PLANNING_DISCUSSION.md 37l): yes TRUE, no FALSE, unknown or a robot
-                            without a VLM UNKNOWN. Facts the VLM judges are listed in VLM_QUESTIONS.
+    (open ?entity)          the robot looks at the middle of the entity and asks its vision-language model "is the
+                            <entity> open?" (robot.vlm.check; LLM_PLANNING_DISCUSSION.md 37l): yes TRUE, no FALSE;
+                            unknown, a robot without a VLM, an entity the world model lacks or that cannot be named
+                            UNKNOWN. Facts the VLM judges are listed in VLM_QUESTIONS.
 
 The names follow PDDL (`hand-empty` as in the classic blocks world), so that a PDDL planner can use the same facts
 later (order of work, item 7). Nothing here depends on a particular robot: what a robot can sense comes from its
@@ -26,12 +27,16 @@ robot_skills parts, and a robot that cannot tell gives UNKNOWN.
 """
 from collections import namedtuple
 
-import PyKDL as kdl
+import functools
+import time
+
 import rospy
 from action_server_msgs.msg import Fact as FactMsg
-from pykdl_ros import VectorStamped
+from robocup_knowledge import load_knowledge
 from robot_skills import vlm
 from robot_skills.arm.grasp_sensor import GripperMeasurement
+from robot_smach_states.util.entity_descriptions import spoken_name
+from robot_smach_states.world_model.world_model import look_at_segmentation_area
 
 UNKNOWN = FactMsg.STATE_UNKNOWN
 TRUE = FactMsg.STATE_TRUE
@@ -49,16 +54,12 @@ FALSE_EFFECT_SENTENCES = {
 }
 
 #: The facts a vision-language model judges, as the yes-or-no question it is asked: predicate -> question, with {0},
-#: {1}, ... the names of the fact's arguments (the entity's type, or for furniture its name); yes means the fact holds.
-#: A new predicate the VLM can judge is one line here. The first argument is the entity the robot looks at and the
-#: question is about.
+#: {1}, ... the names of the fact's arguments (entity_descriptions.spoken_name); yes means the fact holds. A new
+#: predicate the VLM can judge is one line here. The first argument is the entity the robot looks at and the question
+#: is about.
 VLM_QUESTIONS = {
     "open": "is the {0} open?",
 }
-#: Types that say too little to name an entity in a question: its id is used instead
-GENERIC_TYPES = ("furniture", "object", "unknown")
-#: Seconds the head may take to look at the entity before the VLM is asked
-LOOK_TIMEOUT = 3.0
 
 
 class Fact(namedtuple("Fact", ["predicate", "arguments"])):
@@ -147,59 +148,53 @@ def check_at(robot, entity_id, place):
     return TRUE if robot.ed.get_entity(uuid=entity_id) is not None else FALSE
 
 
-def entity_name(entity, entity_id):
+def check_by_vlm(robot, predicate, *entity_ids, timeout=None):
     """
-    How a question names an entity: its type ("dishwasher" for dishwasher-2), or its id when the world model has no
-    type or only a generic one (furniture: "kitchen cabinet"), with underscores as spaces.
+    A fact of VLM_QUESTIONS: the robot looks at the middle of the first entity and asks its vision-language model
+    whether the fact holds (robot.vlm.check, the entity's region shown with its surroundings; an entity it cannot show
+    is unknown).
 
-    >>> from types import SimpleNamespace
-    >>> entity_name(SimpleNamespace(etype="dish_washer"), "dw-2")
-    'dish washer'
-    >>> entity_name(SimpleNamespace(etype="furniture"), "kitchen_cabinet"), entity_name(None, "door_1")
-    ('kitchen cabinet', 'door 1')
-    """
-    etype = getattr(entity, "etype", None) if entity is not None else None
-    if not etype or etype in GENERIC_TYPES:
-        etype = entity_id
-    return str(etype).replace("_", " ")
+    Example: check_by_vlm(hero, "open", "fridge") asks "is the fridge open?" -> TRUE when the VLM answers yes
 
-
-def check_by_vlm(robot, predicate, *entity_ids):
-    """
-    A fact of VLM_QUESTIONS: the robot looks at the first entity and asks its vision-language model whether the fact
-    holds (robot.vlm.check, the entity's region shown with its surroundings, or the whole image).
-
-    Example: check_by_vlm(hero, "open", "dishwasher") asks "is the dishwasher open?" -> TRUE when the VLM answers yes
-
-    :return: TRUE (yes), FALSE (no), or UNKNOWN (the VLM cannot tell or could not be asked, or the robot has no VLM)
+    :param timeout: seconds for the look and the question together; None for the head's and the model's own limits
+    :return: TRUE (yes), FALSE (no), or UNKNOWN: the VLM cannot tell or could not be asked, the robot has no VLM, or an
+        entity is not in the world model or has no name
     """
     vlm_part = getattr(robot, "vlm", None)
     if vlm_part is None:
         return UNKNOWN
     entities = [robot.ed.get_entity(uuid=entity_id) for entity_id in entity_ids]
-    question = VLM_QUESTIONS[predicate].format(*[entity_name(e, i) for e, i in zip(entities, entity_ids)])
-    subject = entities[0] if entities else None
-    if subject is not None:
-        _look_at(robot, subject)
-    result = vlm_part.check(question, subject)
+    names = [spoken_name(entity, _knowledge()) if entity is not None else None for entity in entities]
+    if None in names:
+        rospy.logwarn("Fact ({} {}): not checked, {} not in the world model or without a name".format(
+            predicate, " ".join(entity_ids), entity_ids[names.index(None)]))  # fmt: skip
+        return UNKNOWN
+    question = VLM_QUESTIONS[predicate].format(*names)
+    started = time.monotonic()
+    if hasattr(robot, "head"):  # a robot without a head asks about what its camera sees
+        look_at_segmentation_area(robot, entities[0], height=0.5)
+    left = None if timeout is None else timeout - (time.monotonic() - started)
+    if left is not None and left <= 0:
+        rospy.logwarn("Fact ({} {}): no time left to ask after looking".format(predicate, " ".join(entity_ids)))
+        return UNKNOWN
+    result = vlm_part.check(question, entities[0], subject="the {}".format(names[0]), timeout=left)
     rospy.loginfo("Fact ({} {}): the VLM answers {} to '{}'{}".format(
         predicate, " ".join(entity_ids), result.answer, question,
         " ({})".format(result.failure) if result.failure else ""))  # fmt: skip
     return {vlm.YES: TRUE, vlm.NO: FALSE}.get(result.answer, UNKNOWN)
 
 
-def _look_at(robot, entity):
-    """Turn the head to the middle of the entity's shape (its pose when it has no shape) and wait until it is there"""
-    shape = getattr(entity, "shape", None)
-    height = (shape.z_min + shape.z_max) / 2.0 if shape is not None else 0.0
-    centre = entity.pose.frame * kdl.Vector(0, 0, height)
-    robot.head.look_at_point(VectorStamped(centre, rospy.Time(0), entity.pose.header.frame_id), timeout=LOOK_TIMEOUT)
-    robot.head.wait_for_motion_done(timeout=LOOK_TIMEOUT)
+# lru_cache keeps what the function returned and gives it back on every later call: the knowledge is read from file
+# once, at the first VLM fact, not at import (a module that only checks other facts never needs it)
+@functools.lru_cache(maxsize=1)
+def _knowledge():
+    """The environment's knowledge (ROBOT_ENV), which names the entities in the questions"""
+    return load_knowledge("common")
 
 
 def _vlm_check(predicate):
-    def check(robot, *entity_ids):
-        return check_by_vlm(robot, predicate, *entity_ids)
+    def check(robot, *entity_ids, timeout=None):
+        return check_by_vlm(robot, predicate, *entity_ids, timeout=timeout)
 
     check.__doc__ = "({} ...): {}".format(predicate, check_by_vlm.__doc__.strip().splitlines()[0])
     return check
@@ -244,7 +239,7 @@ def correct_records(fact, robot):
         correction(robot, *fact.arguments)
 
 
-def check_fact(fact, robot):
+def check_fact(fact, robot, timeout=None):
     """
     Check one fact against the robot and the world model.
 
@@ -252,6 +247,7 @@ def check_fact(fact, robot):
 
     :param fact: Fact
     :param robot: robot_skills.Robot
+    :param timeout: seconds a check that takes time may use (a VLM fact: the look and the question); None for no limit
     :return: TRUE, FALSE or UNKNOWN (also for a predicate without a check, or a check that failed)
     """
     check = CHECKS.get(fact.predicate)
@@ -259,6 +255,8 @@ def check_fact(fact, robot):
         rospy.logwarn("No check for the fact {}".format(fact))
         return UNKNOWN
     try:
+        if fact.predicate in VLM_QUESTIONS:
+            return check(robot, *fact.arguments, timeout=timeout)
         return check(robot, *fact.arguments)
     except Exception as e:  # a check that cannot run says nothing about the world
         rospy.logerr("Checking {} failed: {}".format(fact, e))

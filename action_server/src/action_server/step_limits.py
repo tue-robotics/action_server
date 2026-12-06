@@ -23,6 +23,9 @@ STEP_TIME_LIMITS = {
     "count-and-tell": 90.0,
     "guide": 180.0,
     "follow": 300.0,
+    # Not an action: checking the effects a step promises, after it said it succeeded (facts.check_fact), e.g. looking
+    # at the fridge and asking the VLM whether it is open; a check out of time gives unknown
+    "effect-check": 20.0,
 }
 
 #: Seconds for an action without its own limit

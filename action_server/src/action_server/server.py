@@ -111,7 +111,7 @@ class Server(object):
         if action is None:
             return
         for fact in action.effects():
-            state = check_fact(fact, self._robot)
+            state = check_fact(fact, self._robot, step_time_limit("effect-check", self._step_time_limits))
             rospy.loginfo("Effect {} of {}: {}".format(fact, outcome.action, STATE_NAMES[state]))
             outcome.effects.append(fact.to_msg(state))
             if state == FALSE:

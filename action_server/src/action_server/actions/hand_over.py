@@ -1,4 +1,5 @@
 import rospy
+from robot_smach_states.util.entity_descriptions import spoken_name
 
 from .action import Action, ConfigurationData
 from ..facts import Fact, arm_name_of
@@ -108,8 +109,8 @@ class HandOver(Action):
         self._config_result.succeeded = True
 
     def _object_name(self):
-        """What to call the object: the type of the held entity ("apple"), else the type or the category ("drink")
-        of the description, else of the object of "it" """
+        """What to call the object: the name of the held entity ("apple", spoken_name), else the type or the category
+        ("drink") of the description, else of the object of "it" """
         held_name = getattr(self, "_held_name", None)
         if held_name:
             return held_name
@@ -137,7 +138,8 @@ class HandOver(Action):
         self._arm = arm
         self._held_entity = getattr(arm, "occupied_by", None) if arm else None
         # Remember what the arm holds, before the hand-over empties it
-        self._held_name = getattr(getattr(arm, "occupied_by", None), "etype", None) if arm else None
+        held = getattr(arm, "occupied_by", None) if arm else None
+        self._held_name = spoken_name(held, self._knowledge) if held is not None else None
         self._robot.speech.speak("I will hand over the {} now".format(self._object_name()))
         if arm.has_joint_goal('handover_to_human'):
             arm.send_joint_goal('handover_to_human')

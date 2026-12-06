@@ -45,13 +45,13 @@ def robot_with_arm(holds=None, senses=GripperMeasurement.HOLDING, entity_in_worl
     """
     A fake robot "hero" with one arm "arm_center" that records `holds` and whose sensors tell `senses`
     (GripperMeasurement.HOLDING, EMPTY or UNKNOWN; None for an arm that cannot sense a grasp at all). With vlm_checks
-    ({question: "yes" | "no"}) it also has a head and Mockbot's VLM, and a dishwasher in its world model.
+    ({question: "yes" | "no"}) it also has a head and Mockbot's VLM, and a fridge in its world model.
     """
     arm = SimpleNamespace(gripper=SimpleNamespace(occupied_by=holds))
     if senses is not None:
         arm.sensed_holding = lambda: senses
     public_arm = SimpleNamespace(_arm=arm)
-    entities = {"apple-3": APPLE, "dishwasher": furniture("dishwasher", "dishwasher")}
+    entities = {"apple-3": APPLE, "fridge": furniture("fridge", "fridge")}
     robot = SimpleNamespace(robot_name="hero", _arms={"arm_center": arm}, get_arm=mock.Mock(return_value=public_arm),
                             ed=SimpleNamespace(get_entity=lambda uuid: entities.get(uuid) if entity_in_world_model
                                                else None))  # fmt: skip
@@ -235,16 +235,16 @@ class OneStepTaskManager(object):
 class TestVlmFacts(unittest.TestCase):
     """Facts the robot's VLM judges (LLM_PLANNING_DISCUSSION.md 37l): (open ?entity)"""
 
-    OPEN = Fact("open", "dishwasher")
+    OPEN = Fact("open", "fridge")
 
     def test_the_vlms_answer_is_the_facts_state(self):
         for answer, state in [("yes", TRUE), ("no", FALSE)]:
-            robot = robot_with_arm(vlm_checks={"is the dishwasher open?": answer})
+            robot = robot_with_arm(vlm_checks={"is the fridge open?": answer})
             self.assertEqual(state, check_fact(self.OPEN, robot))
         self.assertEqual(UNKNOWN, check_fact(self.OPEN, robot_with_arm(vlm_checks={})))  # the VLM cannot tell
 
     def test_the_robot_looks_at_the_entity_then_asks_about_it(self):
-        robot = robot_with_arm(vlm_checks={"is the dishwasher open?": "yes"})
+        robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
         order, answer = [], robot.vlm.check.side_effect
         robot.head.look_at_point.side_effect = lambda *args, **kwargs: order.append("look")
         robot.head.wait_for_motion_done.side_effect = lambda *args, **kwargs: order.append("wait")
@@ -253,14 +253,35 @@ class TestVlmFacts(unittest.TestCase):
         self.assertEqual(["look", "wait", "check"], order)
         looked_at = robot.head.look_at_point.call_args[0][0]
         self.assertEqual(((1.0, 0.0, 0.4), "map"), (tuple(looked_at.vector), looked_at.header.frame_id))  # its middle
-        question, entity = robot.vlm.check.call_args[0]
-        self.assertEqual(("is the dishwasher open?", "dishwasher"), (question, entity.uuid))
+        (question, entity), options = robot.vlm.check.call_args
+        self.assertEqual(("is the fridge open?", "fridge"), (question, entity.uuid))
+        self.assertEqual("the fridge", options["subject"])  # D2: the prompt's subject has the question's name
 
-    def test_an_entity_the_world_model_lacks_is_asked_about_by_its_name_in_the_whole_image(self):
-        robot = robot_with_arm(entity_in_world_model=False, vlm_checks={"is the dishwasher open?": "no"})
-        self.assertEqual(FALSE, check_fact(self.OPEN, robot))
-        robot.head.look_at_point.assert_not_called()
-        self.assertEqual(("is the dishwasher open?", None), robot.vlm.check.call_args[0])
+    def test_an_entity_the_world_model_lacks_or_without_a_name_is_unknown_without_asking(self):
+        # D1: an answer about whatever the camera sees would be about something else
+        robot = robot_with_arm(entity_in_world_model=False, vlm_checks={"is the fridge open?": "no"})
+        self.assertEqual(UNKNOWN, check_fact(self.OPEN, robot))
+        # D3: a door typed waypoint, or a segmented object with a generated id and no type, has no name
+        for uuid, etype in [("entry_door", "waypoint"), ("4235a1c9e0f94c2a", "")]:
+            robot = robot_with_arm(vlm_checks={})
+            robot.ed = SimpleNamespace(get_entity=lambda uuid, u=uuid, t=etype: furniture(u, t))
+            self.assertEqual(UNKNOWN, check_fact(Fact("open", uuid), robot), uuid)
+            robot.vlm.check.assert_not_called()
+            robot.head.look_at_point.assert_not_called()
+
+    def test_a_robot_without_a_head_asks_about_what_it_sees(self):
+        robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
+        del robot.head
+        self.assertEqual(TRUE, check_fact(self.OPEN, robot))
+
+    def test_the_look_and_the_question_share_the_time_limit(self):
+        robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
+        check_fact(self.OPEN, robot, timeout=20.0)
+        self.assertLessEqual(robot.vlm.check.call_args[1]["timeout"], 20.0)
+        robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
+        with mock.patch("action_server.facts.time.monotonic", side_effect=[0.0, 25.0]):  # the look took it all
+            self.assertEqual(UNKNOWN, check_fact(self.OPEN, robot, timeout=20.0))
+        robot.vlm.check.assert_not_called()
 
     def test_furniture_is_named_by_its_id(self):
         robot = robot_with_arm(vlm_checks={"is the kitchen cabinet open?": "yes"})
@@ -309,9 +330,9 @@ class TestJudgingByEffects(unittest.TestCase):
         self.assertEqual(["apple-3"], [h.entity.id for h in held])
 
     def test_a_vlm_fact_found_false_fails_the_step(self, *_):
-        """A step that promised (open dishwasher) fails when the VLM sees it closed; unknown leaves it standing"""
-        opened = Fact("open", "dishwasher")
-        outcome, _ = self._run([opened], "set_aborted", vlm_checks={"is the dishwasher open?": "no"})
+        """A step that promised (open fridge) fails when the VLM sees it closed; unknown leaves it standing"""
+        opened = Fact("open", "fridge")
+        outcome, _ = self._run([opened], "set_aborted", vlm_checks={"is the fridge open?": "no"})
         self.assertEqual((False, facts.FALSE_EFFECT_SENTENCES["open"]), (outcome.succeeded, outcome.message))
         self.assertEqual([("open", FALSE)], [(e.predicate, e.state) for e in outcome.effects])
         outcome, _ = self._run([opened], "set_succeeded", vlm_checks={})
