@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 """
-Compare the VLM with the robot's existing networks on the evaluation photos of vlm_photo_test.py: which source should
+Compare the VLM with the robot's existing networks on the evaluation photos of vlm_photo_eval.py: which source should
 answer each attribute (LLM_PLANNING_DISCUSSION.md 37k, 37n). A benchmark for us, not a test.
 
     vlm_compare_networks.py --detect         write detections.json next to the photos: the boxes the robot's detectors
-                                             give (YOLO26m objects, YOLOv8-pose people), for vlm_photo_test.py --boxes
+                                             give (YOLO26m objects, YOLOv8-pose people), for vlm_photo_eval.py --boxes
                                              detector
     vlm_compare_networks.py                  score the existing networks against the expected answers
-    vlm_compare_networks.py --vlm run.json   side by side with a run of vlm_photo_test.py (its crop view by default)
+    vlm_compare_networks.py --vlm run.json   side by side with a run of vlm_photo_eval.py (its crop view by default)
 
 The networks are the robot's, run on the photos as on a camera frame scaled to 640:
 - objects: yolo26m (yolo_onnx_ros' model, ED's confidence 0.4), its labels translated with the environment's label map
@@ -38,7 +38,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cv2  # noqa: E402
 import yaml  # noqa: E402
 
-import vlm_photo_test as photo_test  # noqa: E402
+import vlm_photo_eval as photo_eval  # noqa: E402
+from robot_skills import vlm  # noqa: E402
 
 YOLO_MODEL = "~/ros/noetic/system/build/yolo_onnx_ros/resources/yolo26m/yolo26m.onnx"
 POSE_MODEL = "~/MEGA/data/impuls/models/image_recognition_yolo/yolov8n-pose.pt"
@@ -163,17 +164,6 @@ def gesture_of(tags):
     return "none"
 
 
-def best_match(subject, detections):
-    """The detection of the subject's kind that overlaps its box most, if enough (vlm_photo_test.MATCHING_IOU)"""
-    best = None
-    for detection in detections:
-        if detection["kind"] == subject["kind"]:
-            overlap = photo_test.iou(subject["box"], detection["box"])
-            if overlap >= photo_test.MATCHING_IOU and (best is None or overlap > best[0]):
-                best = (overlap, detection)
-    return best[1] if best else None
-
-
 def network_answers(subject, detection, knowledge):
     """
     What the networks answer for the attributes of a subject, as describe's values (UNKNOWN where they do not tell).
@@ -196,11 +186,11 @@ def compare(expected, detections, knowledge, vlm_run=None, vlm_view="crop", out=
     counts = defaultdict(lambda: defaultdict(int))
     for photo, entry in expected["photos"].items():
         for subject in entry.get("subjects") or []:
-            if not subject.get("describe") or subject["kind"] not in photo_test.DESCRIBE_SUBJECT:
+            if not subject.get("describe") or subject["kind"] not in photo_eval.DESCRIBE_SUBJECT:
                 continue
-            answers = network_answers(subject, best_match(subject, detections.get(photo, [])), knowledge)
+            answers = network_answers(subject, photo_eval.best_detection(subject, detections.get(photo, [])), knowledge)
             for name, accepted in subject["describe"].items():
-                outcome = "missed" if answers is None else photo_test.judge_value(answers[name], accepted)
+                outcome = "missed" if answers is None else photo_eval.judge_value(answers[name], accepted)
                 counts[("networks", name)][outcome] += 1
     if vlm_run:
         for r in vlm_run["results"]:
@@ -225,7 +215,7 @@ def compare(expected, detections, knowledge, vlm_run=None, vlm_view="crop", out=
         cells = []
         for source in sources:
             c = counts[(source, name)]
-            acc = photo_test.accuracy(c)
+            acc = photo_eval.accuracy(c)
             cells.append(
                 "{:>36s}".format(
                     "{:5d} {:5d} {:8d} {:6d} {:5s}".format(
@@ -243,26 +233,26 @@ def compare(expected, detections, knowledge, vlm_run=None, vlm_view="crop", out=
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--folder", default=photo_test.PHOTOS)
+    parser.add_argument("--folder", default=photo_eval.PHOTOS)
     parser.add_argument("--detect", action="store_true", help="run the networks and write detections.json")
     parser.add_argument("--yolo", default=YOLO_MODEL)
     parser.add_argument("--pose", default=POSE_MODEL)
-    parser.add_argument("--vlm", help="a JSON run of vlm_photo_test.py to compare with")
-    parser.add_argument("--vlm-view", default="crop", choices=photo_test.SUBJECT_VIEWS)
+    parser.add_argument("--vlm", help="a JSON run of vlm_photo_eval.py to compare with")
+    parser.add_argument("--vlm-view", default="crop", choices=vlm.views.SUBJECT_VIEWS)
     args = parser.parse_args()
 
-    with open(os.path.join(args.folder, photo_test.EXPECTED_FILE)) as f:
+    with open(os.path.join(args.folder, photo_eval.EXPECTED_FILE)) as f:
         expected = yaml.safe_load(f)
     os.environ["ROBOT_ENV"] = expected.get("environment", "impuls")
     from robocup_knowledge import load_knowledge
 
     knowledge = load_knowledge("common")
-    detections_file = os.path.join(args.folder, photo_test.DETECTIONS_FILE)
+    detections_file = os.path.join(args.folder, photo_eval.DETECTIONS_FILE)
     if args.detect:
         networks = Networks(args.yolo, args.pose, knowledge)
         detections = {}
         for photo in expected["photos"]:
-            image, _ = photo_test.scale_to_robot(cv2.imread(os.path.join(args.folder, photo)))
+            image, _ = photo_eval.scale_to_robot(cv2.imread(os.path.join(args.folder, photo)))
             detections[photo] = networks.objects(image) + networks.people(image)
             print("{}: {}".format(photo, ", ".join(
                 "{} {}".format(d["label"], d.get("type") or d.get("category") or d.get("gesture") or "") for d in

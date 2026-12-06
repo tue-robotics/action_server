@@ -3,13 +3,13 @@
 Check the LLM task planner without a robot: send commands to the model and print the
 plan it makes and the recipe the action server would get.
 
-    llm_smoke_test.py --ping                one tiny request to the planner's model: are the address, the key and
+    llm_smoke_eval.py --ping                one tiny request to the planner's model: are the address, the key and
                                             the model right?
-    llm_smoke_test.py                       a few built-in commands
-    llm_smoke_test.py "bring me a pepsi"    your own commands
-    llm_smoke_test.py --configure ...       also give every recipe to the action server's task manager, with the
+    llm_smoke_eval.py                       a few built-in commands
+    llm_smoke_eval.py "bring me a pepsi"    your own commands
+    llm_smoke_eval.py --configure ...       also give every recipe to the action server's task manager, with the
                                             mock robot, and show whether it accepts it and which actions it adds
-    llm_smoke_test.py --show-prompt         print the instructions and the schema; no request is made
+    llm_smoke_eval.py --show-prompt         print the instructions and the schema; no request is made
 
 The model is llm_client's planner job: the bringup's parameters/llm/llm_client.yaml (ROBOT_BRINGUP_PATH), keys in
 llm_client's .env/llm.env; LLM_PROFILE=local or cloud chooses the profile. Everything but --ping also needs ROBOT_ENV.

@@ -1,7 +1,10 @@
-"""The LLM tools around the planner: the measurement script and the log forwarding (end-of-L1 review, 2026-12-02)"""
+"""The manual model tools of scripts/ (the measurement, the evaluations), without a model, a robot or the photos"""
 
+import glob
 import importlib.util
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -10,7 +13,19 @@ from llm_client import Completion
 from robot_skills.test_tools.mock_vlm_config import CHECK_INSTRUCTIONS, DESCRIBE_INSTRUCTIONS, mock_vlm_config
 
 
-MEASURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "llm_measure.py")
+SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
+MEASURE = os.path.join(SCRIPTS, "llm_measure.py")
+
+
+class TestToolsStart(unittest.TestCase):
+    def test_every_tool_shows_its_help(self):
+        """Regression: vlm_compare_networks.py stopped at its start after a name it used moved to robot_skills.vlm"""
+        tools = [path for path in sorted(glob.glob(os.path.join(SCRIPTS, "*.py"))) if not path.endswith("main.py")]
+        self.assertGreaterEqual(len(tools), 5)
+        for path in tools:
+            run = subprocess.run([sys.executable, path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 timeout=60)  # fmt: skip
+            self.assertEqual(0, run.returncode, "{}: {}".format(os.path.basename(path), run.stderr.decode()[-500:]))
 
 
 def load_measure_script():
@@ -63,18 +78,18 @@ class TestMeasure(unittest.TestCase):
         self.assertEqual({0.1}, {c.latency for c in completions.values()})
 
 
-PHOTO_TEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "vlm_photo_test.py")
+PHOTO_EVAL = os.path.join(SCRIPTS, "vlm_photo_eval.py")
 
 
-def load_photo_test_script():
-    spec = importlib.util.spec_from_file_location("vlm_photo_test", PHOTO_TEST)
+def load_photo_eval_script():
+    spec = importlib.util.spec_from_file_location("vlm_photo_eval", PHOTO_EVAL)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-class TestVlmPhotoTest(unittest.TestCase):
-    """The scoring of vlm_photo_test.py (LLM_PLANNING_DISCUSSION.md 37m), without a model or the private photos"""
+class TestVlmPhotoEval(unittest.TestCase):
+    """The scoring of vlm_photo_eval.py (LLM_PLANNING_DISCUSSION.md 37m), without a model or the private photos"""
 
     EXPECTED = {"photos": {
         "table/a.jpeg": {
@@ -93,7 +108,7 @@ class TestVlmPhotoTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.script = load_photo_test_script()
+        cls.script = load_photo_eval_script()
 
     def args(self, **values):
         defaults = {"photos": None, "views": ["crop", "marked"], "boxes": ["expected"]}
@@ -175,6 +190,62 @@ class TestVlmPhotoTest(unittest.TestCase):
         self.assertEqual(["correct", "correct", {"type": "correct", "color": "correct"}],
                          [r["correct"] for r in judged])  # fmt: skip
         self.assertEqual("wrong", ran[0]["correct"])  # the run itself is not changed
+
+    def test_an_attribute_added_to_the_expected_answers_after_a_run_is_left_out(self):
+        """Regression (review D10): an attribute the run did not ask about raised KeyError in --report"""
+        ran = [{"photo": "table/a.jpeg", "subject": 0, "task": "describe", "answer": {"type": ["coke", ""]},
+                "boxes": "expected", "view": "crop"}]  # fmt: skip
+        judged = self.script.rejudge(ran, self.EXPECTED)  # the file now also accepts a colour, not asked then
+        self.assertEqual([{"type": "correct"}], [r["correct"] for r in judged])
+        self.assertEqual(1, self.script.scores(judged)["describe"][("expected", "crop")]["correct"])
+
+    def send_check(self, check, full_size=False, box=(148, 350, 186, 412), photo="table/a.jpeg"):
+        """send() of one check of the can in a 2048 x 1536 photo, with check standing in for vlm.check"""
+        import cv2
+        import numpy as np
+        from unittest import mock
+
+        request = {"photo": photo, "boxes": "expected", "subject": 0, "kind": "object", "name": "the object",
+                   "box": list(box) if box else None, "label": None, "task": "check", "view": "crop",
+                   "question": "is the can red?", "expected": True}  # fmt: skip
+        with tempfile.TemporaryDirectory() as folder:
+            os.makedirs(os.path.join(folder, "table"))
+            cv2.imwrite(os.path.join(folder, "table", "a.jpeg"), np.zeros((1536, 2048, 3), np.uint8))
+            with mock.patch.object(self.script.vlm, "check", side_effect=check) as fake:
+                result = self.script.send(None, None, request, self.script.Photos(folder, full_size), None)
+        return result, fake
+
+    def test_full_size_photos_get_the_box_scaled_to_their_size(self):
+        """The expected boxes are at the robot camera's size (640 x 480); a full-size photo (2048 x 1536) is 3.2 times
+        larger, and so is the box the model is shown"""
+        from llm_client import Completion
+
+        answer = lambda job, config, image, question, subject, region, view: SimpleNamespace(  # noqa: E731
+            answer="yes", seen="a red can", completion=Completion("{}", 0.5))
+        for full_size, shape, box in [(False, (480, 640), (148, 350, 38, 62)),
+                                      (True, (1536, 2048), (474, 1120, 121, 198))]:  # fmt: skip
+            result, fake = self.send_check(answer, full_size)
+            _, _, image, _, _, region, _ = fake.call_args[0]
+            self.assertEqual(shape, image.shape[:2])
+            self.assertEqual(box, (region.x_offset, region.y_offset, region.width, region.height))
+            self.assertEqual(("correct", ["yes", "a red can"]), (result["correct"], result["answer"]))
+
+    def test_a_subject_the_detectors_missed_is_not_asked(self):
+        result, fake = self.send_check(None, box=None)
+        self.assertTrue(result["missed"])
+        fake.assert_not_called()
+
+    def test_any_error_of_a_request_is_its_failure_and_the_run_goes_on(self):
+        """Regression (review D10): only the model's own errors were caught; any other ended the run unwritten"""
+
+        def broken(*args):
+            raise RuntimeError("cv2 cannot encode")
+
+        self.assertEqual("RuntimeError: cv2 cannot encode", self.send_check(broken)[0]["failure"])
+        unreadable, fake = self.send_check(broken, photo="table/gone.jpeg")
+        self.assertTrue(unreadable["failure"].startswith("IOError: Cannot read the photo") or
+                        unreadable["failure"].startswith("OSError: Cannot read the photo"))  # fmt: skip
+        fake.assert_not_called()
 
     def test_report_shows_each_view_in_its_own_column(self):
         """A view's score is under that view's heading, in separate tables for describe and check (regression: one

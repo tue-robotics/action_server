@@ -3,14 +3,14 @@
 Score the VLM tools (robot_skills.vlm: describe and check) on photos with known answers, the way the robot asks them:
 every photo scaled to the robot camera's resolution, every subject shown in every view (LLM_PLANNING_DISCUSSION.md 37m).
 
-    vlm_photo_test.py                                every photo and view, boxes from the expected answers
-    vlm_photo_test.py --label qwen3.5-4b --output qwen3.5-4b.json
-    LLM_PROFILE=cloud vlm_photo_test.py --label claude-sonnet --output claude.json
-    vlm_photo_test.py --boxes expected detector      also as the robot sees today (detections.json, written by
+    vlm_photo_eval.py                                every photo and view, boxes from the expected answers
+    vlm_photo_eval.py --label qwen3.5-4b --output qwen3.5-4b.json
+    LLM_PROFILE=cloud vlm_photo_eval.py --label claude-sonnet --output claude.json
+    vlm_photo_eval.py --boxes expected detector      also as the robot sees today (detections.json, written by
                                                      vlm_compare_networks.py): a subject its detectors miss is missed
-    vlm_photo_test.py --views crop --photos person   one view, only the photos whose path contains "person"
-    vlm_photo_test.py --full-size                    the photos at their own size (a reference: the robot has 640)
-    vlm_photo_test.py --report a.json b.json         the scores of earlier runs side by side
+    vlm_photo_eval.py --views crop --photos person   one view, only the photos whose path contains "person"
+    vlm_photo_eval.py --full-size                    the photos at their own size (a reference: the robot has 640)
+    vlm_photo_eval.py --report a.json b.json         the scores of earlier runs side by side
 
 The photos and their expected answers (expected_vlm_answers.yaml: subjects with their boxes, the accepted values of
 each attribute, yes-or-no questions with their answer) are private and stay out of git (default folder
@@ -89,20 +89,17 @@ def iou(a, b):
     return float(intersection) / union if union > 0 else 0.0
 
 
-def detector_box(subject, detections):
+def best_detection(subject, detections):
     """
-    The box the robot's detectors give a subject: the best overlapping detection of its kind (a person's from the pose
-    network, an object's from YOLO); furniture keeps its expected box, which on the robot comes from the map.
+    The detection of the subject's kind that overlaps its box most, when it overlaps enough (MATCHING_IOU).
 
-    Example: detector_box({"kind": "object", "box": [148, 350, 186, 412]}, [{"kind": "object", "label": "bottle",
-             "box": [248, 300, 285, 412]}]) -> None (the detector missed it)
+    Example: best_detection({"kind": "object", "box": [148, 350, 186, 412]}, [{"kind": "object", "label": "cup",
+             "box": [150, 352, 186, 410]}]) -> {"kind": "object", "label": "cup", "box": [150, 352, 186, 410]}
 
     :param subject: a subject of the expected answers
     :param detections: the photo's detections, [{"kind", "label", "confidence", "box"}]
-    :return: (box, the detection's label), or None when no detection overlaps it enough
+    :return: the detection, or None when none overlaps it enough
     """
-    if subject["kind"] == "furniture":
-        return subject["box"], "map"
     best = None
     for detection in detections:
         if detection["kind"] != subject["kind"]:
@@ -110,7 +107,23 @@ def detector_box(subject, detections):
         overlap = iou(subject["box"], detection["box"])
         if overlap >= MATCHING_IOU and (best is None or overlap > best[0]):
             best = (overlap, detection)
-    return (best[1]["box"], best[1]["label"]) if best else None
+    return best[1] if best else None
+
+
+def detector_box(subject, detections):
+    """
+    The box the robot's detectors give a subject: its best detection (a person's from the pose network, an object's
+    from YOLO); furniture keeps its expected box, which on the robot comes from the map.
+
+    Example: detector_box({"kind": "object", "box": [148, 350, 186, 412]}, [{"kind": "object", "label": "bottle",
+             "box": [248, 300, 285, 412]}]) -> None (the detector missed it)
+
+    :return: (box, the detection's label), or None when the detectors missed it
+    """
+    if subject["kind"] == "furniture":
+        return subject["box"], "map"
+    detection = best_detection(subject, detections)
+    return (detection["box"], detection["label"]) if detection else None
 
 
 def describe_request(kind, knowledge):
@@ -189,29 +202,29 @@ def send(job, config, request, photos, knowledge):
 
     :return: the request with its result: answer (describe: attribute -> [value, words]; check: [answer, seen]),
         correct (describe: attribute -> "correct" / "wrong" / "declined"; check: the same, one word), the numbers of
-        the request (llm_measure.record), or failure (the error); a subject its detectors missed is "missed"
+        the request (llm_measure.record), or failure (any error, e.g. no model or an unreadable photo: the run goes
+        on); a subject its detectors missed is "missed", without a request
     """
     result = dict(request)
     if request["subject"] is not None and request["box"] is None:
         result["missed"] = True
         return result
-    image, factor = photos.get(request["photo"])
-    subject_region = vlm.region(*[v * factor for v in request["box"]]) if request["box"] else None
     try:
+        image, factor = photos.get(request["photo"])
+        subject_region = vlm.region(*[v * factor for v in request["box"]]) if request["box"] else None
         if request["task"] == "describe":
             attributes, meanings = describe_request(request["kind"], knowledge)
             answer = vlm.describe(job, config, image, attributes, DESCRIBE_SUBJECT[request["kind"]], subject_region,
                                   request["view"], meanings)  # fmt: skip
             result["answer"] = {name: list(a) for name, a in answer.answers.items()}
-            result["correct"] = {name: judge_value(answer.value(name), accepted)
-                                 for name, accepted in request["accepted"].items()}  # fmt: skip
+            result["correct"] = judge_description(result["answer"], request["accepted"])
         else:
             answer = vlm.check(job, config, image, request["question"], request["name"], subject_region,
                                request["view"])  # fmt: skip
             result["answer"] = [answer.answer, answer.seen]
             result["correct"] = judge_check(answer.answer, request["expected"])
         result["measured"] = record(answer.completion)
-    except (BackendError, vlm.VlmAnswerError, ValueError) as e:
+    except Exception as e:  # any error is this request's failure: the run goes on and is written
         result["failure"] = "{}: {}".format(type(e).__name__, e)
     return result
 
@@ -225,6 +238,19 @@ def judge_value(value, accepted):
     if value == vlm.UNKNOWN:
         return "declined"
     return "correct" if value in [str(a) for a in accepted] else "wrong"
+
+
+def judge_description(answers, accepted):
+    """
+    The attributes of a describe answer judged against the accepted values; an attribute that was not asked (added to
+    the expected answers after the run) is left out.
+
+    Example: judge_description({"type": ["coke", ""]}, {"type": ["coke"], "material": ["metal"]}) -> {"type": "correct"}
+
+    :param answers: attribute -> [value, words], as a result keeps them
+    :param accepted: attribute -> the accepted values (the expected answers)
+    """
+    return {name: judge_value(answers[name][0], values) for name, values in accepted.items() if name in answers}
 
 
 def judge_check(answer, expected):
@@ -251,7 +277,8 @@ def scores(results):
     for r in results:
         key = (r["boxes"], r["view"])
         if r["task"] == "describe":
-            for name in r["accepted"]:
+            unasked = r.get("missed") or r.get("failure")
+            for name in r["accepted"] if unasked else r["correct"]:  # answered: the attributes it was asked
                 outcome = "missed" if r.get("missed") else "failed" if r.get("failure") else r["correct"][name]
                 describe[key][outcome] += 1
                 attributes[key + (name,)][outcome] += 1
@@ -314,8 +341,9 @@ def rejudge(results, expected):
     The answers of a run judged again against the expected answers as they are now (after a correction), without
     asking the model again: the expected answers file is the one truth for every run.
 
-    A question whose expected answer is now null, or that is no longer in the file, is left out; a subject is found
-    by its photo and its index, so a correction keeps the order of the subjects.
+    A question whose expected answer is now null, or that is no longer in the file, is left out, and so is an
+    attribute the run did not ask about; a subject is found by its photo and its index, so a correction keeps the order
+    of the subjects.
 
     Example: a check "is there a bag of chips on the table?" answered "no" and expected yes when it ran, now expected
     null -> left out of the scores
@@ -339,8 +367,7 @@ def rejudge(results, expected):
                 continue
             result["accepted"] = subject["describe"]
             if result.get("answer"):
-                result["correct"] = {name: judge_value(result["answer"][name][0], accepted)
-                                     for name, accepted in result["accepted"].items()}  # fmt: skip
+                result["correct"] = judge_description(result["answer"], result["accepted"])
         else:
             checks = (subject or entry).get("checks") or []
             now = [c["expected"] for c in checks if c["question"] == result.get("question")]  # a run from before: none

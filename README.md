@@ -166,10 +166,10 @@ with the command, `planner.plan(command, follow_ups=[(question, answer)])`, and 
 `LLM_PROFILE=local` (or `cloud`) switches the profile for a test. Check the model without a robot:
 
 ```bash
-rosrun action_server llm_smoke_test.py --ping          # one tiny request: are the address, the key and the model right?
-rosrun action_server llm_smoke_test.py                 # plans a few commands
-rosrun action_server llm_smoke_test.py --configure "bring me a coke"   # also: does the action server accept the recipe?
-rosrun action_server llm_smoke_test.py --show-prompt   # what the model receives; makes no request
+rosrun action_server llm_smoke_eval.py --ping          # one tiny request: are the address, the key and the model right?
+rosrun action_server llm_smoke_eval.py                 # plans a few commands
+rosrun action_server llm_smoke_eval.py --configure "bring me a coke"   # also: does the action server accept the recipe?
+rosrun action_server llm_smoke_eval.py --show-prompt   # what the model receives; makes no request
 ```
 
 `--configure` gives each recipe to the task manager with the mock robot, so it needs a roscore but no simulator. It

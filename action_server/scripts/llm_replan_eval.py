@@ -3,14 +3,14 @@
 Check how the LLM task planner replans: send the real model a command with what happened when its plan ran (failed
 steps, written as the action server reports them) and check that its answer is a sensible next plan.
 
-    llm_replan_test.py                  every case once
-    llm_replan_test.py --repeat 3       every case three times (the model does not answer the same every time)
-    llm_replan_test.py grasp_failed     only the cases whose name contains one of these words
-    llm_replan_test.py --show           print the request of every case; no request is made
+    llm_replan_eval.py                  every case once
+    llm_replan_eval.py --repeat 3       every case three times (the model does not answer the same every time)
+    llm_replan_eval.py grasp_failed     only the cases whose name contains one of these words
+    llm_replan_eval.py --show           print the request of every case; no request is made
 
 A check accepts every sensible answer, not one plan: after "not found" both looking elsewhere and asking the person
 pass. The cases are written for the impuls environment (ROBOT_ENV=impuls). The model is llm_client's planner job, as
-in llm_smoke_test.py (LLM_PROFILE=local for the model server); no robot and no roscore.
+in llm_smoke_eval.py (LLM_PROFILE=local for the model server); no robot and no roscore.
 
 The set stays as the measure for later changes of the planner: memory (3f), the action registry (item S) and a local
 model (L2). Exit code 1 when a case failed.
