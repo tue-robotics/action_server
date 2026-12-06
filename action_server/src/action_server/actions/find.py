@@ -11,6 +11,7 @@ from .action import Action, ConfigurationData
 from ..facts import Fact
 from ..outcomes import NOT_FOUND, UNREACHABLE, entity_ref
 from .entity_description import resolve_entity_description
+from .util.unchecked import cannot_check_sentence, not_checked_sentence
 
 
 class Find(Action):
@@ -241,25 +242,25 @@ class Find(Action):
 
     def _not_checked_sentence(self):
         """
-        What the search could not check of the person it found, as a sentence for the result; "" when it checked all.
+        What the search could not check of the person it found, for the result: every such attribute, also those no
+        source can judge (said before the search, so not spoken again); "" when it checked all.
 
         Example: the VLM could not tell the garment -> " I could not check their garment. "
         """
         found = self._found_entity_designator.resolve() if self._found_entity_designator else None
         designator = getattr(self, "_unchecked_while_searching", None)
         unchecked = (designator.resolve() or {}).get(found.uuid, []) if found is not None and designator else []
-        unchecked = [a for a in unchecked if a not in getattr(self, "_unchecked_attributes", [])]  # said before
         if not unchecked:
             return ""
-        sentence = "I could not check their {}.".format(" or ".join(a.replace("_", " ") for a in unchecked))
-        self._robot.speech.speak(sentence)
-        return " {} ".format(sentence)
+        not_said = [name for name in unchecked if name not in getattr(self, "_unchecked_attributes", [])]
+        if not_said:
+            self._robot.speech.speak(not_checked_sentence(not_said))
+        return " {} ".format(not_checked_sentence(unchecked))
 
     def _start(self):
         unchecked = getattr(self, "_unchecked_attributes", [])
         if unchecked:
-            self._robot.speech.speak("I cannot see the {} of people yet, so I will not look at that.".format(
-                " or ".join(a.replace("_", " ") for a in unchecked)))
+            self._robot.speech.speak(cannot_check_sentence(unchecked))
         for fsm in self._find_state_machines:
             if self._preempt_requested:
                 return

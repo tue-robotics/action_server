@@ -144,12 +144,19 @@ class TestActionReasons(unittest.TestCase):
         self.assertEqual(["apple-3"], [e.id for e in result.entities])
 
     def test_find_a_described_person_says_what_the_search_could_not_check(self):
-        """The VLM could not tell the garment of the person found: the result and HERO say so (KNOWN_ISSUES #28)"""
+        """
+        What the search could not check of the person found is in the result for the planner, all of it, and HERO says
+        what it did not say before the search (37r; B3: an attribute without a source was missing from the result)
+        """
         from robot_smach_states.util.designators import VariableDesignator
 
-        for unchecked, before, said in [(["garment"], [], "I could not check their garment."),
-                                        ([], [], ""),
-                                        (["garment"], ["garment"], "")]:  # already said before the search
+        for unchecked, before, in_result, spoken in [
+            (["garment"], [], "I could not check their garment.", "I could not check their garment."),
+            ([], [], "", ""),
+            (["garment"], ["garment"], "I could not check their garment.", ""),  # no source: said before the search
+            (["garment", "pose"], ["garment"], "I could not check their garment or pose.",
+             "I could not check their pose."),
+        ]:  # fmt: skip
             action = find.Find()
             action._semantics = SimpleNamespace(object=SimpleNamespace(type="person", id=None, category=None),
                                                 source_location=SimpleNamespace(id="kitchen"))
@@ -164,9 +171,10 @@ class TestActionReasons(unittest.TestCase):
             result = self._run(action)
             self.assertTrue(result.succeeded)
             self.assertIn("I found a person at the kitchen.", result.message)
-            if said:
-                self.assertIn(said, result.message)
-                self.robot.speech.speak.assert_any_call(said)
+            said = [c[0][0] for c in self.robot.speech.speak.call_args_list if "could not check" in c[0][0]]
+            self.assertEqual([spoken] if spoken else [], said, unchecked)
+            if in_result:
+                self.assertIn(in_result, result.message)
             else:
                 self.assertNotIn("could not check", result.message)
 
