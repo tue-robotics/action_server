@@ -14,11 +14,12 @@ every photo scaled to the robot camera's resolution, every subject shown in ever
 
 The photos and their expected answers (expected_vlm_answers.yaml: subjects with their boxes, the accepted values of
 each attribute, statements with yes or no) are private and stay out of git (default folder ~/data/vlm_eval). The
-model is llm_client's vlm job (LLM_PROFILE=cloud for Claude through Claude Code). Scores: describe per attribute
-(correct, wrong, declined = unknown), check as balanced accuracy (the mean of the yes and the no statements answered
-right: a model that always says yes scores 0.5), and the latency and tokens of every request, for us (not for the
-paper; the robot's numbers come from HERO2). Not a CI test: it needs a model and the photos. Exit code 1 when a request
-failed.
+model is llm_client's vlm job (LLM_PROFILE=cloud for Claude through Claude Code); the prompts and picture settings are
+the robot's (its bringup's parameters/llm/vlm*, robot_skills.vlm.load_vlm_config), so a change there is measured here.
+Scores: describe per attribute (correct, wrong, declined = unknown), check as balanced accuracy (the mean of the yes
+and the no statements answered right: a model that always says yes scores 0.5), and the latency and tokens of every
+request, for us (not for the paper; the robot's numbers come from HERO2). Not a CI test: it needs a model and the
+photos. Exit code 1 when a request failed.
 """
 
 import argparse
@@ -57,7 +58,6 @@ ROBOT_LONG_SIDE = 640
 DESCRIBE_SUBJECT = {"person": "the person", "object": "the object"}
 #: A detector's box is that of a subject when it overlaps it this much (intersection over union)
 MATCHING_IOU = 0.5
-SUBJECT_VIEWS = (vlm.CROP, vlm.CONTEXT, vlm.MARKED)
 
 
 def scale_to_robot(image, long_side=ROBOT_LONG_SIDE):
@@ -182,9 +182,9 @@ class Photos(object):
             return self._cache[photo]
 
 
-def send(job, request, photos, knowledge):
+def send(job, config, request, photos, knowledge):
     """
-    Send one request and score its answer.
+    Send one request and score its answer, with the robot's prompts and picture settings (config).
 
     :return: the request with its result: answer (describe: attribute -> [value, words]; check: [answer, seen]),
         correct (describe: attribute -> "correct" / "wrong" / "declined"; check: the same, one word), the numbers of
@@ -199,13 +199,13 @@ def send(job, request, photos, knowledge):
     try:
         if request["task"] == "describe":
             attributes, meanings = describe_request(request["kind"], knowledge)
-            answer = vlm.describe(job, image, attributes, DESCRIBE_SUBJECT[request["kind"]], box, request["view"],
-                                  meanings)  # fmt: skip
+            answer = vlm.describe(job, config, image, attributes, DESCRIBE_SUBJECT[request["kind"]], box,
+                                  request["view"], meanings)  # fmt: skip
             result["answer"] = {name: list(a) for name, a in answer.answers.items()}
             result["correct"] = {name: judge_value(answer.value(name), accepted)
                                  for name, accepted in request["accepted"].items()}  # fmt: skip
         else:
-            answer = vlm.check(job, image, request["statement"], request["name"], box, request["view"])
+            answer = vlm.check(job, config, image, request["statement"], request["name"], box, request["view"])
             result["answer"] = [answer.answer, answer.seen]
             result["correct"] = judge_check(answer.answer, request["expected"])
         result["measured"] = record(answer.completion)
@@ -389,7 +389,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--folder", default=PHOTOS, help="the photos and {}".format(EXPECTED_FILE))
     parser.add_argument("--photos", nargs="*", help="only the photos whose path contains one of these words")
-    parser.add_argument("--views", nargs="+", default=list(SUBJECT_VIEWS), choices=SUBJECT_VIEWS)
+    parser.add_argument("--views", nargs="+", default=list(vlm.views.SUBJECT_VIEWS), choices=vlm.views.SUBJECT_VIEWS)
     parser.add_argument("--boxes", nargs="+", default=["expected"], choices=["expected", "detector"])
     parser.add_argument("--full-size", action="store_true", help="show the photos at their own size")
     parser.add_argument("--workers", type=int, default=1, help="requests at the same time (the server has 2 slots)")
@@ -412,7 +412,7 @@ def main():
 
     knowledge = load_knowledge("common")
     try:
-        job = for_job("vlm")
+        job, config = for_job("vlm"), vlm.load_vlm_config()  # the robot's model, prompts and settings (the bringup's)
     except SettingsError as e:
         print("Cannot start: {}".format(e))
         return 2
@@ -427,7 +427,7 @@ def main():
     done = [0]
 
     def run(request):
-        result = send(job, request, photos, knowledge)
+        result = send(job, config, request, photos, knowledge)
         done[0] += 1
         if done[0] % 25 == 0:
             print("  {} of {}".format(done[0], len(requests)), flush=True)

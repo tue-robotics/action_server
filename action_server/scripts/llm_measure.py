@@ -32,16 +32,17 @@ import cv2
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from llm_client import SettingsError, for_job  # noqa: E402
-from llm_client.settings import read_values  # noqa: E402
 from robocup_knowledge import load_knowledge  # noqa: E402
 from robot_skills import vlm  # noqa: E402
+from robot_skills.vlm import load_vlm_config  # noqa: E402
 from robot_smach_states.util.entity_descriptions import (  # noqa: E402
     OBJECT_ATTRIBUTE_MEANINGS,
     object_attributes_to_describe,
 )
 
 from action_server.llm import LLMPlanner, describe_request, load_vocabulary  # noqa: E402
-from action_server.llm.knowledge import KnowledgeError, find_knowledge_file  # noqa: E402
+from action_server.llm.knowledge import KnowledgeError  # noqa: E402
+from action_server.llm.planner import load_instructions  # noqa: E402
 
 COMMAND = "bring me a coke from the dinner table and then tell me a joke"
 STATEMENT = "there is a red can on the table"
@@ -133,27 +134,26 @@ def requests_of(jobs, args):
     # the last job made
     if "planner" in jobs:
         planner_job = for_job("planner")
-        instructions = find_knowledge_file(read_values()[0].get("LLM_KNOWLEDGE_FILE")).read_text()
-        planner = LLMPlanner(planner_job, load_vocabulary(), instructions)
+        planner = LLMPlanner(planner_job, load_vocabulary(), load_instructions())
         planner_messages = [{"role": "user", "content": describe_request(args.command)}]
         found["planner"] = (
             planner_job.describe(),
             lambda: planner_job.generate(planner.system_prompt, planner_messages, planner.schema, schema_name="plan"),
         )
     if "check" in jobs or "describe" in jobs:
-        vlm_job = for_job("vlm")
+        vlm_job, vlm_config = for_job("vlm"), load_vlm_config()  # the robot's model, prompts and settings
         image = cv2.imread(args.image) if args.image else test_image()
         if image is None:
             raise OSError("Cannot read the image {}".format(args.image))
     if "check" in jobs:
-        found["check"] = (vlm_job.describe(), lambda: vlm.check(vlm_job, image, args.statement).completion)
+        found["check"] = (vlm_job.describe(), lambda: vlm.check(vlm_job, vlm_config, image, args.statement).completion)
     if "describe" in jobs:
         attributes = object_attributes_to_describe(load_knowledge("common"), color=True)
         box = vlm.Box(*args.box) if args.box else None
         found["describe"] = (
             vlm_job.describe(),
             lambda: vlm.describe(
-                vlm_job, image, attributes, "the object", box, meanings=OBJECT_ATTRIBUTE_MEANINGS
+                vlm_job, vlm_config, image, attributes, "the object", box, meanings=OBJECT_ATTRIBUTE_MEANINGS
             ).completion,
         )
     return found

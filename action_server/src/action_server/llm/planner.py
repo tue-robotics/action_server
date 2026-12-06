@@ -6,11 +6,11 @@ import re
 from collections import namedtuple
 
 import rospy
-from llm_client import for_job
+from llm_client import for_job, load_prompt, render_prompt
 from llm_client.settings import read_values
 from robot_skills.util.llm_logs import forward_llm_client_logs
 
-from .knowledge import describe_vocabulary, find_knowledge_file, load_vocabulary, render_prompt
+from .knowledge import describe_vocabulary, load_vocabulary
 from .schema import PlanError, SAY_KEYWORDS, STATUS_OK, build_plan_schema, compile_plan, describe_actions, \
     describe_person_attributes
 
@@ -31,6 +31,19 @@ RememberedCommand = namedtuple("RememberedCommand", ["command", "follow_ups", "s
 
 #: A value that is one name, as every name in the plan schema is (dinner_table, it, raising_left_arm): written bare
 _NAME = re.compile(r"^[\w-]+$")
+#: The planner's instructions in the robot's bringup (parameters/llm), with the vocabulary's {{placeholders}}
+INSTRUCTIONS_FILE = "task_planner.md"
+
+
+def load_instructions():
+    """
+    The planner's instructions: the bringup's task_planner.md, or the file the LLM_KNOWLEDGE_FILE setting names.
+
+    Example: load_instructions() -> "<!-- ... -->\\nYou plan tasks for HERO ... Rooms: {{rooms}} ..."
+
+    :raises llm_client.SettingsError: when the file cannot be found
+    """
+    return load_prompt(INSTRUCTIONS_FILE, read_values()[0].get("LLM_KNOWLEDGE_FILE"))
 
 
 def _value(value):
@@ -305,12 +318,12 @@ class LLMPlanner(object):
         LLM_PROFILE for a test), the instructions of the bringup (or LLM_KNOWLEDGE_FILE), the environment in ROBOT_ENV
 
         :param job: llm_client Job; default for_job("planner")
-        :raises llm_client.SettingsError: when the configuration is missing or wrong
-        :raises KnowledgeError: when the instructions file is missing
+        :raises llm_client.SettingsError: when the configuration or the instructions file is missing or wrong
+        :raises KnowledgeError: when the environment's vocabulary cannot be loaded
         """
         forward_llm_client_logs()
         job = job or for_job("planner")
-        instructions = find_knowledge_file(read_values()[0].get("LLM_KNOWLEDGE_FILE")).read_text()
+        instructions = load_instructions()
         rospy.loginfo("LLM planner: {}".format(job.describe()))
         return cls(job, load_vocabulary(), instructions)
 

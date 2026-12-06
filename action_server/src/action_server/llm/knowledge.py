@@ -8,17 +8,10 @@ for the active ROBOT_ENV, the same source as the grammars and the NER entity lin
 and filled in where the file has {{placeholders}}.
 """
 import os
-import re
-from pathlib import Path
-
-KNOWLEDGE_FILE_IN_BRINGUP = Path("parameters") / "llm" / "task_planner.md"
-
-_COMMENT = re.compile(r"<!--.*?-->\n?", re.DOTALL)
-_PLACEHOLDER = re.compile(r"{{\s*(\w+)\s*}}")
 
 
 class KnowledgeError(Exception):
-    """The instructions or the vocabulary of the environment cannot be loaded"""
+    """The vocabulary of the environment cannot be loaded"""
 
 
 class Vocabulary(object):
@@ -81,24 +74,6 @@ def load_vocabulary():
                       usual_locations=usual_locations)
 
 
-def find_knowledge_file(configured=None):
-    """
-    :param configured: the LLM_KNOWLEDGE_FILE setting, if it is set
-    :return: Path of the instructions file; default $ROBOT_BRINGUP_PATH/parameters/llm/task_planner.md
-    :raises KnowledgeError: when no file is configured or the file does not exist
-    """
-    if configured:
-        path = Path(configured).expanduser()
-    elif os.environ.get("ROBOT_BRINGUP_PATH"):
-        path = Path(os.environ["ROBOT_BRINGUP_PATH"]) / KNOWLEDGE_FILE_IN_BRINGUP
-    else:
-        raise KnowledgeError("No instructions file: set LLM_KNOWLEDGE_FILE, or ROBOT_BRINGUP_PATH to use "
-                             "<bringup>/{}".format(KNOWLEDGE_FILE_IN_BRINGUP))
-    if not path.is_file():
-        raise KnowledgeError("Instructions file {} does not exist".format(path))
-    return path
-
-
 def describe_vocabulary(vocabulary):
     """
     :param vocabulary: Vocabulary
@@ -122,22 +97,3 @@ def describe_vocabulary(vocabulary):
             "furniture": ", ".join(furniture),
             "objects": "\n".join(objects),
             "people": ", ".join(vocabulary.people)}
-
-
-def render_prompt(template, values):
-    """
-    Fill the {{placeholders}} of the instructions and drop the <!-- comments -->, which are for the people
-    who edit the file.
-
-    :param template: text of the instructions file
-    :param values: dict placeholder name -> text
-    :raises KnowledgeError: when the template has a placeholder that is not in values
-    """
-    def fill(match):
-        name = match.group(1)
-        if name not in values:
-            raise KnowledgeError("Unknown placeholder {{{{{}}}}} in the instructions; known: {}".format(
-                name, ", ".join(sorted(values))))
-        return values[name]
-
-    return _PLACEHOLDER.sub(fill, _COMMENT.sub("", template)).strip()

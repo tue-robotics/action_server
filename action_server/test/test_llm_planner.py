@@ -1,11 +1,10 @@
 import json
 import unittest
 
-from llm_client import Completion
+from llm_client import Completion, SettingsError
 
 from action_server.action_factory import ActionFactory
 from action_server.llm import LLMPlanner, PlanError, Vocabulary, build_plan_schema, compile_plan
-from action_server.llm.knowledge import KnowledgeError, render_prompt
 from action_server.llm.schema import ACTIONS
 
 VOCABULARY = Vocabulary(
@@ -184,9 +183,9 @@ class TestPlanner(unittest.TestCase):
         self.assertIn("- drink (usually on dinner_table): coke", prompt)
         self.assertIn("- `hand-over`", prompt)
 
-    def test_unknown_placeholder_is_an_error(self):
-        with self.assertRaises(KnowledgeError):
-            render_prompt("{{romos}}", {"rooms": "kitchen"})
+    def test_instructions_with_an_unknown_placeholder_are_refused(self):
+        with self.assertRaises(SettingsError):
+            LLMPlanner(FakeBackend(), VOCABULARY, "Rooms: {{romos}}")
 
     def test_plan_gives_the_recipe(self):
         backend = FakeBackend(plan(step("navigate-to", destination="kitchen"), reply="I will go to the kitchen"))

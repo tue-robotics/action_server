@@ -27,11 +27,10 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from llm_client import for_job  # noqa: E402
-from llm_client.settings import read_values  # noqa: E402
 
 from action_server.llm import BackendError, KnowledgeError, LLMPlanner, PlanError, SettingsError, \
     load_vocabulary  # noqa: E402
-from action_server.llm.knowledge import find_knowledge_file  # noqa: E402
+from action_server.llm.planner import INSTRUCTIONS_FILE, load_instructions  # noqa: E402
 
 COMMANDS = ["go to the kitchen",
             "bring me a coke from the dinner table",
@@ -114,9 +113,8 @@ def main():
 
         if args.show_prompt:
             # The prompt does not depend on the keys, so this also works before they are filled in
-            knowledge_file = find_knowledge_file(read_values()[0].get("LLM_KNOWLEDGE_FILE"))
-            planner = LLMPlanner(Unconnected(), load_vocabulary(), knowledge_file.read_text())
-            print("# Instructions ({})\n\n{}\n".format(knowledge_file, planner.system_prompt))
+            planner = LLMPlanner(Unconnected(), load_vocabulary(), load_instructions())
+            print("# Instructions ({})\n\n{}\n".format(INSTRUCTIONS_FILE, planner.system_prompt))
             print("# Schema\n\n{}".format(json.dumps(planner.schema, indent=2)))
             return 0
 

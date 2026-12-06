@@ -7,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 
 from llm_client import Completion
+from robot_skills.test_tools.mock_vlm_config import CHECK_INSTRUCTIONS, DESCRIBE_INSTRUCTIONS, mock_vlm_config
 
 
 MEASURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "llm_measure.py")
@@ -37,30 +38,26 @@ class TestMeasure(unittest.TestCase):
     def test_each_measurement_goes_to_its_own_job(self):
         measure = load_measure_script()
         jobs = {"planner": FakeJob("planner"), "vlm": FakeJob("vlm", '{"seen": "a red can", "answer": "yes"}')}
-        handle, instructions = tempfile.mkstemp()
-        os.close(handle)
-        self.addCleanup(os.remove, instructions)
         measure.for_job = jobs.get
-        measure.read_values = lambda: ({}, None)
-        measure.find_knowledge_file = lambda configured: __import__("pathlib").Path(instructions)
+        measure.load_instructions = lambda: "instructions"
         measure.load_vocabulary = lambda: None
         measure.LLMPlanner = lambda job, vocabulary, text: SimpleNamespace(system_prompt="planner prompt", schema={})
         measure.describe_request = lambda command: command
         measure.load_knowledge = lambda name: SimpleNamespace(object_names=["coke"], object_categories=["drink"])
+        measure.load_vlm_config = mock_vlm_config
 
         args = SimpleNamespace(command="go to the kitchen", image=None, statement="the door is open", box=None)
         requests = measure.requests_of(["planner", "check", "describe"], args)
         completions = {name: send() for name, (_, send) in requests.items()}
 
         self.assertEqual([("planner prompt", "go to the kitchen", "plan", False)], jobs["planner"].requests)
-        # check and describe are robot_skills.vlm's tools on the vlm job, with the drawn image
-        from robot_skills.vlm import prompts
+        # check and describe are robot_skills.vlm's tools on the vlm job, with the drawn image and the robot's prompts
 
         (check_prompt, check_text, check_schema, check_image), (describe_prompt, describe_text, describe_schema,
                                                                 describe_image) = jobs["vlm"].requests  # fmt: skip
-        self.assertEqual((prompts.CHECK_INSTRUCTIONS, "check", True), (check_prompt, check_schema, check_image))
+        self.assertEqual((CHECK_INSTRUCTIONS, "check", True), (check_prompt, check_schema, check_image))
         self.assertTrue(check_text.endswith("Statement: the door is open"))
-        self.assertEqual((prompts.DESCRIBE_INSTRUCTIONS, "description", True),
+        self.assertEqual((DESCRIBE_INSTRUCTIONS, "description", True),
                          (describe_prompt, describe_schema, describe_image))  # fmt: skip
         self.assertIn("- type (which object of the list it is): coke", describe_text)
         self.assertEqual({0.1}, {c.latency for c in completions.values()})
