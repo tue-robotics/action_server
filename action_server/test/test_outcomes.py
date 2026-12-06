@@ -321,6 +321,36 @@ class TestActionReasons(unittest.TestCase):
             self.assertFailed(outcomes.UNREACHABLE, self._run(action))
 
 
+def _description(type=None, category=None):
+    return SimpleNamespace(type=type, category=category, id=None)
+
+
+class TestNamesInSentences(unittest.TestCase):
+    """How find and hand-over name an object in what they say (pinned before P4f gives them one naming function)"""
+
+    def test_find_names_the_found_entity_by_its_type_else_the_description(self):
+        for found, wanted, name in [(APPLE, _description("apple"), "apple"),
+                                    (SimpleNamespace(uuid="x", etype=""), _description("apple"), "apple"),
+                                    (None, _description(category="drink"), "drink"),
+                                    (SimpleNamespace(uuid="x", etype="coke"), _description(category="drink"), "coke")]:
+            action = find.Find()
+            action._semantics = SimpleNamespace(object=wanted)
+            action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=found))
+            self.assertEqual(name, action._found_name())
+
+    def test_hand_over_names_the_held_entity_else_the_description_else_it(self):
+        for held, wanted, earlier, name in [("apple", _description("coke"), None, "apple"),
+                                            (None, _description("coke"), None, "coke"),
+                                            (None, _description(category="drink"), None, "drink"),
+                                            (None, _description("reference"), _description("banana"), "banana"),
+                                            (None, _description("reference"), None, "object")]:
+            action = hand_over.HandOver()
+            action._held_name = held
+            action.semantics = SimpleNamespace(object=wanted)
+            action.context = SimpleNamespace(object=earlier)
+            self.assertEqual(name, action._object_name())
+
+
 class FakeTaskManager(object):
     """
     Runs given action results in order; an exception in the list is raised by its step. A step is (action class name,
