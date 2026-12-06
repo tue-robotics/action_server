@@ -13,11 +13,12 @@ every photo scaled to the robot camera's resolution, every subject shown in ever
     vlm_photo_test.py --report a.json b.json         the scores of earlier runs side by side
 
 The photos and their expected answers (expected_vlm_answers.yaml: subjects with their boxes, the accepted values of
-each attribute, statements with yes or no) are private and stay out of git (default folder ~/data/vlm_eval). The
-model is llm_client's vlm job (LLM_PROFILE=cloud for Claude through Claude Code); the prompts and picture settings are
-the robot's (its bringup's parameters/llm/vlm*, robot_skills.vlm.load_vlm_config), so a change there is measured here.
+each attribute, yes-or-no questions with their answer) are private and stay out of git (default folder
+~/data/vlm_eval). The model is llm_client's vlm job (LLM_PROFILE=cloud for Claude through Claude Code); the prompts
+and picture settings are the robot's (its bringup's parameters/llm/vlm*, robot_skills.vlm.load_vlm_config), so a change
+there is measured here.
 Scores: describe per attribute (correct, wrong, declined = unknown), check as balanced accuracy (the mean of the yes
-and the no statements answered right: a model that always says yes scores 0.5), and the latency and tokens of every
+and the no questions answered right: a model that always says yes scores 0.5), and the latency and tokens of every
 request, for us (not for the paper; the robot's numbers come from HERO2). Not a CI test: it needs a model and the
 photos. Exit code 1 when a request failed.
 """
@@ -132,7 +133,7 @@ def plan_requests(expected, args, detections):
     every view; the photo's own checks once, on the whole photo.
 
     :return: list of dicts, each one request: photo, boxes ("expected" / "detector"), subject (index), kind, view, task
-        ("describe" / "check"), statement and expected (checks), accepted (describe), box, label (the detector's)
+        ("describe" / "check"), question and expected (checks), accepted (describe), box, label (the detector's)
     """
     requests = []
     for photo, entry in expected["photos"].items():
@@ -151,13 +152,13 @@ def plan_requests(expected, args, detections):
                         requests.append(dict(common, task="describe", view=view, accepted=subject["describe"]))
                     for check in subject.get("checks") or []:
                         if check["expected"] is not None:
-                            requests.append(dict(common, task="check", view=view, statement=check["statement"],
+                            requests.append(dict(common, task="check", view=view, question=check["question"],
                                                  expected=check["expected"]))  # fmt: skip
         for check in entry.get("checks") or []:
             if check["expected"] is not None:
                 requests.append({"photo": photo, "boxes": "none", "subject": None, "kind": None, "name": None,
                                  "box": None, "label": None, "task": "check", "view": vlm.WHOLE,
-                                 "statement": check["statement"], "expected": check["expected"]})  # fmt: skip
+                                 "question": check["question"], "expected": check["expected"]})  # fmt: skip
     return requests
 
 
@@ -195,17 +196,18 @@ def send(job, config, request, photos, knowledge):
         result["missed"] = True
         return result
     image, factor = photos.get(request["photo"])
-    box = vlm.Box(*[v * factor for v in request["box"]]) if request["box"] else None
+    subject_region = vlm.region(*[v * factor for v in request["box"]]) if request["box"] else None
     try:
         if request["task"] == "describe":
             attributes, meanings = describe_request(request["kind"], knowledge)
-            answer = vlm.describe(job, config, image, attributes, DESCRIBE_SUBJECT[request["kind"]], box,
+            answer = vlm.describe(job, config, image, attributes, DESCRIBE_SUBJECT[request["kind"]], subject_region,
                                   request["view"], meanings)  # fmt: skip
             result["answer"] = {name: list(a) for name, a in answer.answers.items()}
             result["correct"] = {name: judge_value(answer.value(name), accepted)
                                  for name, accepted in request["accepted"].items()}  # fmt: skip
         else:
-            answer = vlm.check(job, config, image, request["statement"], request["name"], box, request["view"])
+            answer = vlm.check(job, config, image, request["question"], request["name"], subject_region,
+                               request["view"])  # fmt: skip
             result["answer"] = [answer.answer, answer.seen]
             result["correct"] = judge_check(answer.answer, request["expected"])
         result["measured"] = record(answer.completion)
@@ -271,7 +273,7 @@ def accuracy(counts):
 
 
 def balanced(check):
-    """The mean of the share of yes statements and of no statements answered right"""
+    """The mean of the share of yes questions and of no questions answered right"""
     shares = [float(right) / n for right, n in (check["yes"], check["no"]) if n]
     return sum(shares) / len(shares) if shares else None
 
@@ -296,7 +298,7 @@ def print_scores(results, out=sys.stdout):
                 name, " ".join("{:17.2f}".format(accuracy(s["attributes"][k + (name,)]) or 0) for k in keys)
             )
         )
-    out.write("\ncheck (statements)          yes right   no right  declined  missed  failed  balanced\n")
+    out.write("\ncheck (questions)           yes right   no right  declined  missed  failed  balanced\n")
     for (boxes, view), c in sorted(s["check"].items()):
         out.write("  {:9s} {:8s} {:5s} {:4d}/{:<4d} {:5d}/{:<4d} {:8d} {:7d} {:7d}  {:8.2f}\n".format(
             boxes, view, "", c["yes"][0], c["yes"][1], c["no"][0], c["no"][1], c["declined"], c["missed"], c["failed"],
@@ -312,10 +314,10 @@ def rejudge(results, expected):
     The answers of a run judged again against the expected answers as they are now (after a correction), without
     asking the model again: the expected answers file is the one truth for every run.
 
-    A statement whose expected answer is now null, or that is no longer in the file, is left out; a subject is found
+    A question whose expected answer is now null, or that is no longer in the file, is left out; a subject is found
     by its photo and its index, so a correction keeps the order of the subjects.
 
-    Example: a check "there is a bag of chips on the table" answered "no" and expected yes when it ran, now expected
+    Example: a check "is there a bag of chips on the table?" answered "no" and expected yes when it ran, now expected
     null -> left out of the scores
 
     :param results: the results of a run (send's)
@@ -341,7 +343,7 @@ def rejudge(results, expected):
                                      for name, accepted in result["accepted"].items()}  # fmt: skip
         else:
             checks = (subject or entry).get("checks") or []
-            now = [c["expected"] for c in checks if c["statement"] == result["statement"]]
+            now = [c["expected"] for c in checks if c["question"] == result.get("question")]  # a run from before: none
             if not now or now[0] is None:
                 continue
             result["expected"] = now[0]

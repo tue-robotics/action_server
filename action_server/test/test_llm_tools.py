@@ -46,7 +46,7 @@ class TestMeasure(unittest.TestCase):
         measure.load_knowledge = lambda name: SimpleNamespace(object_names=["coke"], object_categories=["drink"])
         measure.load_vlm_config = mock_vlm_config
 
-        args = SimpleNamespace(command="go to the kitchen", image=None, statement="the door is open", box=None)
+        args = SimpleNamespace(command="go to the kitchen", image=None, question="is the door open?", box=None)
         requests = measure.requests_of(["planner", "check", "describe"], args)
         completions = {name: send() for name, (_, send) in requests.items()}
 
@@ -56,7 +56,7 @@ class TestMeasure(unittest.TestCase):
         (check_prompt, check_text, check_schema, check_image), (describe_prompt, describe_text, describe_schema,
                                                                 describe_image) = jobs["vlm"].requests  # fmt: skip
         self.assertEqual((CHECK_INSTRUCTIONS, "check", True), (check_prompt, check_schema, check_image))
-        self.assertTrue(check_text.endswith("Statement: the door is open"))
+        self.assertTrue(check_text.endswith("Question: is the door open?"))
         self.assertEqual((DESCRIBE_INSTRUCTIONS, "description", True),
                          (describe_prompt, describe_schema, describe_image))  # fmt: skip
         self.assertIn("- type (which object of the list it is): coke", describe_text)
@@ -81,14 +81,14 @@ class TestVlmPhotoTest(unittest.TestCase):
             "subjects": [
                 {"subject": "the object", "kind": "object", "box": [148, 350, 186, 412],
                  "describe": {"type": ["coke"], "color": ["red"]},
-                 "checks": [{"statement": "the can is red", "expected": True},
-                            {"statement": "the can is open", "expected": None}]},
+                 "checks": [{"question": "is the can red?", "expected": True},
+                            {"question": "is the can open?", "expected": None}]},
                 {"subject": "the cabinet", "kind": "furniture", "box": [0, 0, 100, 100],
-                 "checks": [{"statement": "the cabinet is open", "expected": False}]},
+                 "checks": [{"question": "is the cabinet open?", "expected": False}]},
             ],
-            "checks": [{"statement": "there is a banana", "expected": False}],
+            "checks": [{"question": "is there a banana?", "expected": False}],
         },
-        "person/b.jpeg": {"subjects": [], "checks": [{"statement": "there is a person", "expected": True}]},
+        "person/b.jpeg": {"subjects": [], "checks": [{"question": "is there a person?", "expected": True}]},
     }}  # fmt: skip
 
     @classmethod
@@ -109,14 +109,15 @@ class TestVlmPhotoTest(unittest.TestCase):
 
     def test_every_request_is_planned_once_per_view_and_unknown_truths_are_skipped(self):
         requests = self.script.plan_requests(self.EXPECTED, self.args(), {})
-        kinds = sorted((r["photo"], r["task"], r["view"], r.get("statement")) for r in requests)
+        kinds = sorted((r["photo"], r["task"], r["view"], r.get("question")) for r in requests)
         self.assertEqual(sorted([
             ("table/a.jpeg", "describe", "crop", None), ("table/a.jpeg", "describe", "marked", None),
-            ("table/a.jpeg", "check", "crop", "the can is red"), ("table/a.jpeg", "check", "marked", "the can is red"),
-            ("table/a.jpeg", "check", "crop", "the cabinet is open"),
-            ("table/a.jpeg", "check", "marked", "the cabinet is open"),
-            ("table/a.jpeg", "check", "whole", "there is a banana"),
-            ("person/b.jpeg", "check", "whole", "there is a person"),
+            ("table/a.jpeg", "check", "crop", "is the can red?"),
+            ("table/a.jpeg", "check", "marked", "is the can red?"),
+            ("table/a.jpeg", "check", "crop", "is the cabinet open?"),
+            ("table/a.jpeg", "check", "marked", "is the cabinet open?"),
+            ("table/a.jpeg", "check", "whole", "is there a banana?"),
+            ("person/b.jpeg", "check", "whole", "is there a person?"),
         ]), kinds)  # fmt: skip
         only_people = self.script.plan_requests(self.EXPECTED, self.args(photos=["person"]), {})
         self.assertEqual(["person/b.jpeg"], [r["photo"] for r in only_people])
@@ -148,7 +149,7 @@ class TestVlmPhotoTest(unittest.TestCase):
              "failure": "VlmAnswerError: no JSON"},
         ]  # fmt: skip
         scores = s.scores(results)
-        # a model that always says yes would get 0.5: the yes and the no statements count equally
+        # a model that always says yes would get 0.5: the yes and the no questions count equally
         self.assertAlmostEqual((1.0 + 0.5) / 2, s.balanced(scores["check"][("expected", "crop")]))
         self.assertEqual(1, scores["check"][("detector", "crop")]["missed"])
         describe = scores["describe"][("expected", "crop")]
@@ -158,19 +159,19 @@ class TestVlmPhotoTest(unittest.TestCase):
     def test_earlier_runs_are_judged_by_the_expected_answers_as_they_are_now(self):
         s = self.script
         ran = [
-            {"photo": "table/a.jpeg", "subject": 0, "task": "check", "statement": "the can is red", "expected": False,
+            {"photo": "table/a.jpeg", "subject": 0, "task": "check", "question": "is the can red?", "expected": False,
              "answer": ["yes", "red"], "correct": "wrong", "boxes": "expected", "view": "crop"},
-            {"photo": "table/a.jpeg", "subject": None, "task": "check", "statement": "there is a banana",
+            {"photo": "table/a.jpeg", "subject": None, "task": "check", "question": "is there a banana?",
              "expected": True, "answer": ["no", ""], "correct": "wrong", "boxes": "none", "view": "whole"},
-            {"photo": "table/a.jpeg", "subject": 0, "task": "check", "statement": "the can is open",
+            {"photo": "table/a.jpeg", "subject": 0, "task": "check", "question": "is the can open?",
              "expected": True, "answer": ["no", ""], "correct": "wrong", "boxes": "expected", "view": "crop"},
             {"photo": "table/a.jpeg", "subject": 0, "task": "describe", "accepted": {"type": ["water"]},
              "answer": {"type": ["coke", ""], "color": ["red", ""]}, "correct": {"type": "wrong"},
              "boxes": "expected", "view": "crop"},
-            {"photo": "gone/c.jpeg", "subject": None, "task": "check", "statement": "x", "expected": True},
+            {"photo": "gone/c.jpeg", "subject": None, "task": "check", "question": "x", "expected": True},
         ]  # fmt: skip
         judged = s.rejudge(ran, self.EXPECTED)
-        # corrected expectations decide; a statement now expected null (the can is open) and a removed photo drop out
+        # corrected expectations decide; a question now expected null (is the can open?) and a removed photo drop out
         self.assertEqual(["correct", "correct", {"type": "correct", "color": "correct"}],
                          [r["correct"] for r in judged])  # fmt: skip
         self.assertEqual("wrong", ran[0]["correct"])  # the run itself is not changed
@@ -187,7 +188,7 @@ class TestVlmPhotoTest(unittest.TestCase):
              "boxes": "expected", "view": view, "measured": {"latency": 2.0}}
             for view in ("crop", "marked")
         ] + [
-            {"photo": "table/a.jpeg", "subject": 0, "task": "check", "statement": "the can is red",
+            {"photo": "table/a.jpeg", "subject": 0, "task": "check", "question": "is the can red?",
              "answer": [answer, ""], "boxes": "expected", "view": view, "measured": {"latency": 1.0}}
             for view, answer in (("crop", "yes"), ("marked", "no"))
         ]  # fmt: skip
@@ -205,7 +206,7 @@ class TestVlmPhotoTest(unittest.TestCase):
         self.assertEqual(["expected/crop", "expected/marked", "median"], headings)
         self.assertEqual(["model-x", "1.00", "1.00", "2.00s"], describe.splitlines()[2].split())
         self.assertEqual(["expected/crop", "expected/marked", "none/whole", "median"], check.splitlines()[1].split())
-        # the can is red: yes in the crop (right), no in the marked view (wrong); no whole-photo checks
+        # is the can red: yes in the crop (right), no in the marked view (wrong); no whole-photo checks
         self.assertEqual(["model-x", "1.00", "0.00", "-", "1.00s"], check.splitlines()[2].split())
 
 

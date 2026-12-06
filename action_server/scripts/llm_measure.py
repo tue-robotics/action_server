@@ -1,14 +1,14 @@
 #!/usr/bin/env python
 """
 Measure the models of the robot's jobs on their real work: the planner's request (its instructions, schema and a
-command) and the VLM tools of robot_skills.vlm on a camera image (check: one statement; describe: an object's type,
-category and colour from the environment's object list). Each request alone, then all at the same time, with the GPU
-memory of every process (start perception first to see the whole budget, e.g. on HERO2).
+command) and the VLM tools of robot_skills.vlm on a camera image (check: one yes-or-no question; describe: an object's
+type, category and colour from the environment's object list). Each request alone, then all at the same time, with
+the GPU memory of every process (start perception first to see the whole budget, e.g. on HERO2).
 
     llm_measure.py                                     the planner and check, 5 rounds, a drawn test image
     LLM_PROFILE=local llm_measure.py --jobs planner check describe --image frame.jpg --rounds 10 \
         --output hero2-qwen3.5-4b.json
-    llm_measure.py --jobs check --statement "the door is open" --image door.jpg
+    llm_measure.py --jobs check --question "is the door open?" --image door.jpg
     llm_measure.py --jobs describe --image frame.jpg --box 200 180 240 260
 
 A camera frame can be saved with the sim-validation skill's vlm_camera_check.py (--save). The first request of each is
@@ -45,7 +45,7 @@ from action_server.llm.knowledge import KnowledgeError  # noqa: E402
 from action_server.llm.planner import load_instructions  # noqa: E402
 
 COMMAND = "bring me a coke from the dinner table and then tell me a joke"
-STATEMENT = "there is a red can on the table"
+QUESTION = "is there a red can on the table?"
 JOBS = ("planner", "check", "describe")
 
 
@@ -125,7 +125,7 @@ def requests_of(jobs, args):
     are the VLM tools of robot_skills.vlm, both on llm_client's vlm job.
 
     :param jobs: names of JOBS
-    :param args: command, image (a file; None for the drawn test image), statement, box (for describe; None: the whole
+    :param args: command, image (a file; None for the drawn test image), question, box (for describe; None: the whole
         image is the object)
     :return: dict name -> (description of the job's model, function)
     """
@@ -146,14 +146,14 @@ def requests_of(jobs, args):
         if image is None:
             raise OSError("Cannot read the image {}".format(args.image))
     if "check" in jobs:
-        found["check"] = (vlm_job.describe(), lambda: vlm.check(vlm_job, vlm_config, image, args.statement).completion)
+        found["check"] = (vlm_job.describe(), lambda: vlm.check(vlm_job, vlm_config, image, args.question).completion)
     if "describe" in jobs:
         attributes = object_attributes_to_describe(load_knowledge("common"), color=True)
-        box = vlm.Box(*args.box) if args.box else None
+        subject_region = vlm.region(*args.box) if args.box else None
         found["describe"] = (
             vlm_job.describe(),
             lambda: vlm.describe(
-                vlm_job, vlm_config, image, attributes, "the object", box, meanings=OBJECT_ATTRIBUTE_MEANINGS
+                vlm_job, vlm_config, image, attributes, "the object", subject_region, meanings=OBJECT_ATTRIBUTE_MEANINGS
             ).completion,
         )
     return found
@@ -217,7 +217,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=5, help="requests per job and measurement")
     parser.add_argument("--command", default=COMMAND, help="the planner's command")
     parser.add_argument("--image", help="JPEG or PNG for check and describe; default a drawn test image")
-    parser.add_argument("--statement", default=STATEMENT, help="the statement check asks about")
+    parser.add_argument("--question", default=QUESTION, help="the yes-or-no question check asks")
     parser.add_argument("--box", nargs=4, type=int, metavar=("X_MIN", "Y_MIN", "X_MAX", "Y_MAX"),
                         help="the object's box for describe; default the whole image")  # fmt: skip
     parser.add_argument("--output", help="write every measurement to this JSON file")
