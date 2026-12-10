@@ -28,6 +28,7 @@ robot_skills parts, and a robot that cannot tell gives UNKNOWN.
 from collections import namedtuple
 
 import functools
+import string
 import time
 
 import rospy
@@ -163,6 +164,11 @@ def check_by_vlm(robot, predicate, *entity_ids, timeout=None):
     vlm_part = getattr(robot, "vlm", None)
     if vlm_part is None:
         return UNKNOWN
+    wanted = _argument_count(VLM_QUESTIONS[predicate])
+    if len(entity_ids) != wanted:
+        rospy.logerr("Fact ({} {}): not checked, '{}' takes {} argument(s), not {}".format(
+            predicate, " ".join(entity_ids), predicate, wanted, len(entity_ids)))  # fmt: skip
+        return UNKNOWN
     entities = [robot.ed.get_entity(uuid=entity_id) for entity_id in entity_ids]
     names = [spoken_name(entity, _knowledge()) if entity is not None else None for entity in entities]
     if None in names:
@@ -182,6 +188,16 @@ def check_by_vlm(robot, predicate, *entity_ids, timeout=None):
         predicate, " ".join(entity_ids), result.answer, question,
         " ({})".format(result.failure) if result.failure else ""))  # fmt: skip
     return {vlm.YES: TRUE, vlm.NO: FALSE}.get(result.answer, UNKNOWN)
+
+
+def _argument_count(question):
+    """
+    How many arguments a question of VLM_QUESTIONS takes: its numbered places {0}, {1}, ...
+
+    >>> _argument_count("is the {0} on the {1}?")
+    2
+    """
+    return len({int(field) for _, field, _, _ in string.Formatter().parse(question) if field})
 
 
 # lru_cache keeps what the function returned and gives it back on every later call: the knowledge is read from file

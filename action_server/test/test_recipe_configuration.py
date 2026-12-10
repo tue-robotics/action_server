@@ -63,6 +63,24 @@ def _person_search(action):
     return semantics.object.attributes, type(machine.get_children()["FIND_PERSON"]).__name__
 
 
+def _search_reports_to_find(action):
+    """
+    Whether what the person search writes about the attributes it could not check reaches the find action, which says
+    them (review B8): every FindPeople inside the find's state machine writes a probe, the action must read it back.
+    """
+    from robot_smach_states.human_interaction.find_people_in_room import FindPeople
+
+    def searches(state):
+        if isinstance(state, FindPeople):
+            return [state]
+        return [found for child in getattr(state, "get_children", dict)().values() for found in searches(child)]
+
+    states = searches(action._find_state_machines[0])
+    for state in states:
+        state._unchecked_attributes_designator.write({"probe": ["garment"]})
+    return bool(states) and action._unchecked_while_searching.resolve() == {"probe": ["garment"]}
+
+
 def _hold(robot, holding):
     """Put objects in the mock robot's arms, as an earlier task left them: {arm name: object type}"""
     for arm_name, object_type in (holding or {}).items():
@@ -86,7 +104,10 @@ def _configure_in_child(robot, recipe, queue, holding=None, attribute_sources=No
                        "person_searches": [_person_search(action) for action in task_manager._action_sequence
                                            if _person_search(action)],
                        "unchecked_attributes": [action._unchecked_attributes for action in task_manager._action_sequence
-                                                if _person_search(action)]})
+                                                if _person_search(action)],
+                       "searches_report_to_find": [_search_reports_to_find(action)
+                                                   for action in task_manager._action_sequence
+                                                   if _person_search(action)]})
         except Exception as e:  # a crash is a result too
             queue.put({"succeeded": False, "missing_field": "", "message": "crashed: {}: {}".format(
                 type(e).__name__, e), "chain": []})
@@ -468,6 +489,11 @@ class TestDescribedPeople(RecipeTestCase):
         self.assertEqual([[]], configure(recipe, attribute_sources={"garment": "vlm"})["unchecked_attributes"])
         everything_vlm = {"gesture": "vlm", "pose": "vlm", "clothing_color": "vlm", "garment": "vlm"}
         self.assertEqual([[]], configure(recipe, attribute_sources=everything_vlm)["unchecked_attributes"])
+
+    def test_the_search_tells_the_find_what_it_could_not_check(self):
+        """B8: find wires its designator into FindPersonInRoom, so what the search could not check reaches the result"""
+        recipe = [{"action": "find", "object": self.WAVING, "source-location": room("kitchen")}]
+        self.assertEqual([True], configure(recipe, attribute_sources={"gesture": "vlm"})["searches_report_to_find"])
 
     def test_a_wrong_source_configuration_does_not_configure(self):
         recipe = [{"action": "find", "object": self.WAVING, "source-location": room("kitchen")}]

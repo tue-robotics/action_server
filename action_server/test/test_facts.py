@@ -19,6 +19,7 @@ from action_server_msgs.msg import Fact as FactMsg  # noqa: E402
 from robot_skills import get_robot  # noqa: E402
 from robot_skills.arm.arms import GripperTypes  # noqa: E402
 from robot_skills.arm.grasp_sensor import GripperMeasurement  # noqa: E402
+from robot_skills import vlm  # noqa: E402
 
 from action_server import facts, outcomes  # noqa: E402
 from action_server import server as server_module  # noqa: E402
@@ -268,6 +269,25 @@ class TestVlmFacts(unittest.TestCase):
             self.assertEqual(UNKNOWN, check_fact(Fact("open", uuid), robot), uuid)
             robot.vlm.check.assert_not_called()
             robot.head.look_at_point.assert_not_called()
+
+    def test_a_look_that_does_not_arrive_leaves_the_answer_to_what_the_camera_shows(self):
+        """D7: the head did not get there in time; the question is still asked, about the entity where the camera
+        sees it now (robot.vlm projects it into the picture; out of view is unknown there, test_vlm_part)"""
+        robot = robot_with_arm(vlm_checks={"is the fridge open?": "no"})
+        robot.head.wait_for_motion_done.return_value = False
+        self.assertEqual(FALSE, check_fact(self.OPEN, robot))
+        robot.vlm.check.return_value = None
+        robot.vlm.check.side_effect = lambda *args, **kwargs: vlm.CheckResult.unknown("fridge is not in view")
+        self.assertEqual(UNKNOWN, check_fact(self.OPEN, robot))
+
+    def test_a_fact_with_another_number_of_arguments_than_its_question_is_not_asked(self):
+        """D7: (open fridge kitchen) asked about the fridge and dropped the kitchen; (open) raised"""
+        for fact in (Fact("open"), Fact("open", "fridge", "kitchen")):
+            robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
+            with mock.patch("action_server.facts.rospy.logerr") as logerr:
+                self.assertEqual(UNKNOWN, facts.check_by_vlm(robot, fact.predicate, *fact.arguments), str(fact))
+            robot.vlm.check.assert_not_called()
+            logerr.assert_called_once()
 
     def test_a_robot_without_a_head_asks_about_what_it_sees(self):
         robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
