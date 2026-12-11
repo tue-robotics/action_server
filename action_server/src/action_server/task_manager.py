@@ -174,15 +174,19 @@ class TaskManager(object):
         else:
             return None
 
-    def execute_next_action(self):
-        """Run the next action of the task; when the task was stopped meanwhile, there is none: a cancelled result"""
+    def execute_next_action(self, deadline=None):
+        """
+        Run the next action of the task; when the task was stopped meanwhile, there is none: a cancelled result.
+
+        :param deadline: robot_skills.util.deadline.Deadline by which the step must end; None for no limit
+        """
         if not self._action_sequence:
             return ActionResult(succeeded=False, reason=CANCELLED)
         self._active_action = self._action_sequence.pop(0)
         self.last_action = self._active_action
         self.running_step = self._active_action.recipe_step
         try:
-            result = self._active_action.start()
+            result = self._active_action.start(deadline)
         except Exception as e:
             # if the action crashes, assume that the other actions in the sequence become invalid,
             # so clear the action sequence before re-raising the exception

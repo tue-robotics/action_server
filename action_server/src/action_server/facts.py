@@ -29,13 +29,13 @@ from collections import namedtuple
 
 import functools
 import string
-import time
 
 import rospy
 from action_server_msgs.msg import Fact as FactMsg
 from robocup_knowledge import load_knowledge
 from robot_skills import vlm
 from robot_skills.arm.grasp_sensor import GripperMeasurement
+from robot_skills.util.deadline import Deadline
 from robot_smach_states.util.entity_descriptions import spoken_name
 from robot_smach_states.world_model.world_model import look_at_segmentation_area
 
@@ -176,18 +176,17 @@ def check_by_vlm(robot, predicate, *entity_ids, timeout=None):
             predicate, " ".join(entity_ids), entity_ids[names.index(None)]))  # fmt: skip
         return UNKNOWN
     question = VLM_QUESTIONS[predicate].format(*names)
-    started = time.monotonic()
+    deadline = Deadline.never() if timeout is None else Deadline.in_seconds(timeout)
     if hasattr(robot, "head"):  # a robot without a head asks about what its camera sees
         look_at_segmentation_area(robot, entities[0], height=0.5)
-    left = None if timeout is None else timeout - (time.monotonic() - started)
-    if left is not None and left <= 0:
+    if deadline.passed():
         rospy.logwarn("Fact ({} {}): no time left to ask after looking".format(predicate, " ".join(entity_ids)))
         return UNKNOWN
-    result = vlm_part.check(question, entities[0], subject="the {}".format(names[0]), timeout=left)
+    result = vlm_part.check(question, entities[0], subject="the {}".format(names[0]), timeout=deadline.timeout())
     rospy.loginfo("Fact ({} {}): the VLM answers {} to '{}'{}".format(
         predicate, " ".join(entity_ids), result.answer, question,
         " ({})".format(result.failure) if result.failure else ""))  # fmt: skip
-    return {vlm.YES: TRUE, vlm.NO: FALSE}.get(result.answer, UNKNOWN)
+    return {True: TRUE, False: FALSE}.get(vlm.truth(result.answer), UNKNOWN)
 
 
 def _argument_count(question):

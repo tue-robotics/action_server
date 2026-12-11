@@ -1,5 +1,4 @@
 import threading
-import time
 
 import yaml
 
@@ -7,6 +6,7 @@ import action_server_msgs.msg
 import actionlib
 import rospy
 from action_server_msgs.srv import GetActions, GetActionsResponse
+from robot_skills.util.deadline import Deadline, robot_time
 from robot_smach_states.util.attribute_sources import person_attribute_sources
 
 from .action_factory import class_name_camelcase_to_dashes
@@ -15,16 +15,6 @@ from .facts import FALSE, FALSE_EFFECT_SENTENCES, STATE_NAMES, check_fact, corre
 from .outcomes import CANCELLED, CRASHED, NOT_POSSIBLE, TIMEOUT, failed_outcome, held_by, step_outcome
 from .step_limits import STOP_GRACE_PERIOD, step_time_limit
 from .task_manager import TaskManager
-
-
-def robot_time():
-    """
-    The time steps are measured in, in seconds: ROS time when this runs in a ROS node (simulated time in simulation,
-    so a step gets as much robot time when the simulator runs slower than real time), else a monotonic wall clock.
-    """
-    if rospy.core.is_initialized():
-        return rospy.get_time()
-    return time.monotonic()
 
 
 class Server(object):
@@ -135,7 +125,8 @@ class Server(object):
         """
         Run the next step of the task in its own thread and wait for it, at most its time limit.
 
-        When the time is up the step is asked to stop (`timeout`); a cancel of the client does the same (`cancelled`,
+        The step is told its deadline (Action.start), so that it can end by itself before it (37y). When the time is up
+        the step is asked to stop (`timeout`); a cancel of the client does the same (`cancelled`,
         see _cancel). A stopped step gets STOP_GRACE_PERIOD seconds to end; if it does not, the server is busy until
         it does.
 
@@ -147,21 +138,21 @@ class Server(object):
         :raises: what the step raised
         """
         ended = {}
+        deadline = Deadline.in_seconds(step_time_limit(step_name, self._step_time_limits))
 
         def run_step():
             try:
-                ended["result"] = self._task_manager.execute_next_action()
+                ended["result"] = self._task_manager.execute_next_action(deadline)
             except Exception as e:  # handed to the server's thread below
                 ended["error"] = e
 
         worker = threading.Thread(target=run_step, name="step {}".format(step_name), daemon=True)
         worker.start()
-        deadline = robot_time() + step_time_limit(step_name, self._step_time_limits)
         stopped_at = None
         while worker.is_alive():
             worker.join(0.1)
             now = robot_time()
-            if self._stop_reason is None and now > deadline:
+            if self._stop_reason is None and deadline.passed():
                 rospy.logwarn("Step {} ran out of time: stopping it".format(step_name))
                 self._stop(TIMEOUT)
             if self._stop_reason is not None and stopped_at is None:

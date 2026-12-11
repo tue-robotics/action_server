@@ -259,9 +259,9 @@ def judge_check(answer, expected):
 
     Example: judge_check("no", False) -> "correct"; judge_check("unknown", True) -> "declined"
     """
-    if answer == vlm.UNKNOWN:
+    if vlm.truth(answer) is None:
         return "declined"
-    return "correct" if (answer == vlm.YES) == bool(expected) else "wrong"
+    return "correct" if vlm.truth(answer) == bool(expected) else "wrong"
 
 
 def scores(results):

@@ -19,6 +19,8 @@ import hmi  # noqa: E402
 from action_server_msgs.msg import EntityRef, Holding, StepOutcome, TaskResult  # noqa: E402
 
 from action_server import outcomes  # noqa: E402
+from robot_skills.util import deadline as deadline_module  # noqa: E402
+from robot_skills.util.deadline import Deadline  # noqa: E402
 from action_server.actions.action import ActionResult, ConfigurationResult  # noqa: E402
 from action_server.actions import (answer_question, ask_for_help, count_and_tell, find, follow, guide,  # noqa: E402
                                    hand_over, inspect_action, navigate_to, pick_up, place, tell_name_of_person)
@@ -193,7 +195,7 @@ class TestActionReasons(unittest.TestCase):
         self.assertEqual("", result.reason)
         self.assertEqual([("cabinet", "perception_failed"), ("dinner_table", "")], result.searched)
 
-    def _find_the_person_in_a_jacket(self, people, answers, failures=(), ask_at_most=2):
+    def _find_the_person_in_a_jacket(self, people, answers, failures=(), ask_at_most=2, deadline=None):
         """
         37v: the search found these people (uuid, unchecked attributes), nearest first; HERO asks those who might fit,
         who answer in turn
@@ -215,6 +217,9 @@ class TestActionReasons(unittest.TestCase):
         action._navigation_state_machine = _machine("arrived")
         _searching(action, "found")
         self.robot.perception.people_to_ask_at_most = ask_at_most
+        self.robot.perception.seconds_to_ask_a_person = 20.0
+        action._deadline = deadline or Deadline.never()  # as Action.start sets it
+        action._search_deadline = VariableDesignator(Deadline.never(), resolve_type=Deadline)
         with mock.patch.object(find, "AskYesNo") as ask:
             ask.return_value.execute.side_effect = list(answers)
             result = self._run(action)
@@ -254,6 +259,26 @@ class TestActionReasons(unittest.TestCase):
         self.assertFailed(outcomes.NOT_FOUND, result)
         self.assertEqual([], self.asked)
         self.assertIn("so I did not take anyone", result.message)
+
+    def test_who_there_is_no_time_left_to_ask_is_not_asked(self):
+        # 37y: deadline at 30 s, 20 s per person: HERO asks bob at 0 s; at 15 s it has no time left for carl
+        clock = iter([0.0, 15.0])
+        with mock.patch.object(deadline_module, "robot_time", lambda: next(clock)):
+            action, result = self._find_the_person_in_a_jacket([("bob", ["garment"]), ("carl", ["garment"])], ["no"],
+                                                               deadline=Deadline(30.0))  # fmt: skip
+        self.assertFailed(outcomes.NOT_FOUND, result)
+        self.assertEqual(Deadline(30.0 - 2 * 20.0), action._search_deadline.resolve())  # the search kept time to ask
+        self.assertEqual(1, len(self.asked))
+        self.assertIn("the 1 I asked said no, and I ran out of time to ask more", result.message)
+
+    def test_the_time_kept_to_ask(self):
+        # 37y: the time to ask each person HERO may ask (2 of 20 s); none for a person by name
+        action = find.Find()
+        action._robot, action._attributes = self.robot, {"garment": "jacket"}
+        self.robot.perception.people_to_ask_at_most, self.robot.perception.seconds_to_ask_a_person = 2, 20.0
+        self.assertEqual(40.0, action._time_to_ask())
+        action._attributes = None
+        self.assertEqual(0.0, action._time_to_ask())
 
     def test_find_a_described_person_nobody_fits(self):
         """Pinned before area 10: a person search that fails is not_found, said and in the result"""
@@ -473,7 +498,7 @@ class FakeTaskManager(object):
     def get_next_action_name(self):
         return self._steps[0][0]
 
-    def execute_next_action(self):
+    def execute_next_action(self, deadline=None):
         step = self._steps.pop(0)
         result = step[1]
         self.running_step = step[2] if len(step) > 2 else 0

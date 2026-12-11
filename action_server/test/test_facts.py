@@ -224,7 +224,7 @@ class OneStepTaskManager(object):
     def get_next_action_name(self):
         return self._steps[0][0]
 
-    def execute_next_action(self):
+    def execute_next_action(self, deadline=None):
         return self._steps.pop(0)[1]
 
     def clear(self):
@@ -300,7 +300,7 @@ class TestVlmFacts(unittest.TestCase):
         check_fact(self.OPEN, robot, timeout=20.0)
         self.assertLessEqual(robot.vlm.check.call_args[1]["timeout"], 20.0)
         robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
-        with mock.patch("action_server.facts.time.monotonic", side_effect=[0.0, 25.0]):  # the look took it all
+        with mock.patch("robot_skills.util.deadline.robot_time", side_effect=[0.0, 25.0]):  # the look took it all
             self.assertEqual(UNKNOWN, check_fact(self.OPEN, robot, timeout=20.0))
         robot.vlm.check.assert_not_called()
 

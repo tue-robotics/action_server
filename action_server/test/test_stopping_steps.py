@@ -49,7 +49,8 @@ class StepsTaskManager(object):
     def get_next_action_name(self):
         return self._steps[0][0]
 
-    def execute_next_action(self):
+    def execute_next_action(self, deadline=None):
+        self.deadline = deadline
         _, run_step = self._steps.pop(0)
         return run_step(self)
 
@@ -95,6 +96,14 @@ class TestStoppingSteps(unittest.TestCase):
         self.assertEqual(TaskResult.RESULT_TASK_EXECUTION_FAILED, result.result)
         self.assertEqual([("navigate-to", False, outcomes.TIMEOUT)],
                          [(o.action, o.succeeded, o.reason) for o in result.outcomes])
+
+    def test_a_step_is_told_its_deadline(self, *_):
+        # 37y: the step's limit from when it starts, in the server's clock, so that it can end before it is stopped
+        server = self._server([("NavigateTo", succeeds)])
+        before = server_module.robot_time()
+        server._add_action_cb(GOAL)
+        deadline = server._task_manager.deadline.at
+        self.assertTrue(before + 0.3 <= deadline <= server_module.robot_time() + 0.3, deadline)
 
     def test_a_cancelled_task_is_preempted_and_its_step_cancelled(self, *_):
         server = self._server([("Say", stops_when_asked)])

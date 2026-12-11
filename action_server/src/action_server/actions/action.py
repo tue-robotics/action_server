@@ -1,6 +1,7 @@
 import rospy
 
 from robocup_knowledge import load_knowledge
+from robot_skills.util.deadline import Deadline
 from robot_skills.robot import Robot
 
 
@@ -98,6 +99,9 @@ class Action(object):
         self._preempt_requested = False
         #: The facts this action promises after it succeeded (facts.Fact), filled in by the action while it runs
         self._effects = []
+        #: The Deadline by which the running step must end, given by the action server; never for an action started
+        #: on its own
+        self._deadline = Deadline.never()
 
     def _check_parameters(self, config):
         for k, v in self._required_field_prompts.items():
@@ -160,13 +164,16 @@ class Action(object):
     def _configure(self, robot, config):
         raise NotImplementedError("Implement me in {}.".format(self.get_name()))
 
-    def start(self):
+    def start(self, deadline=None):
         """
         Runs the execution of the action. Blocks until the action is finished or canceled.
 
+        :param deadline: robot_skills.util.deadline.Deadline by which the step must end: the action server stops it
+            then (`timeout`), so an action that can end honestly before it does (37y); None without a limit
         :return: ActionResult
         """
         rospy.loginfo("Starting executing of action {}.".format(self.get_name()))
+        self._deadline = deadline or Deadline.never()
         self._start()
         return self._execute_result
 

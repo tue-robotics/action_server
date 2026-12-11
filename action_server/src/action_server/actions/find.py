@@ -8,6 +8,7 @@ from robot_smach_states.navigation import Find as StatesFind, NavigateToWaypoint
 from robot_smach_states.util.designators import EdEntityDesignator, VariableDesignator
 from robot_smach_states.util.entity_descriptions import described_person, spoken_name
 from robot_smach_states.util.attribute_sources import person_attribute_sources, unjudgeable_attributes
+from robot_skills.util.deadline import Deadline
 from .action import Action, ConfigurationData
 from ..facts import Fact
 from ..outcomes import NOT_FOUND, PERCEPTION_FAILED, UNREACHABLE, entity_ref
@@ -183,11 +184,14 @@ class Find(Action):
             # The people found with what the search could not check of them, and what failed in the perception: to
             # ask them (37v) and to tell (37t)
             self._search_report = VariableDesignator(PeopleSearchReport([], []), resolve_type=PeopleSearchReport)
+            # When the search must end, written at the start (37y): before the step's deadline, keeping time to ask
+            self._search_deadline = VariableDesignator(Deadline.never(), resolve_type=Deadline)
             self._find_state_machines = [
                 FindPersonInRoom(robot, self._semantics.source_location.id, self._semantics.object.id,
                                  discard_other_labels, self._found_entity_designator.writeable,
                                  attributes=attributes,
-                                 search_report_designator=self._search_report.writeable)]
+                                 search_report_designator=self._search_report.writeable,
+                                 deadline_designator=self._search_deadline)]
             self._search_places = [(self._semantics.source_location.id, None)]
             self._config_result.context['location'] = {
                 'designator': EdEntityDesignator(self._robot, uuid=self._semantics.source_location.id)
@@ -290,6 +294,20 @@ class Find(Action):
         report = self._search_report.resolve() if getattr(self, "_search_report", None) else None
         return report.perception_failures if report else []
 
+    def _time_to_ask(self):
+        """
+        Seconds kept at the end of the step to ask the people who might fit (37y): each person HERO may ask; none for a
+        person by name.
+
+        Example: asking at most 2 people of 20 s each -> 40.0: with 120 s left the search ends after 80 s
+        """
+        perception = self._robot.perception
+        return perception.people_to_ask_at_most * perception.seconds_to_ask_a_person if self._attributes else 0.0
+
+    def _no_time_to_ask(self):
+        """Whether the step has too little time left to ask one more person (37y)"""
+        return self._deadline.left() < self._robot.perception.seconds_to_ask_a_person
+
     def _someone_said_yes(self):
         """
         37v: when the search could not check everything of the people it found, HERO goes to them, nearest first, and
@@ -308,6 +326,9 @@ class Find(Action):
         for person in might_fit[:self._robot.perception.people_to_ask_at_most]:
             if self._preempt_requested:
                 return False
+            if self._no_time_to_ask():
+                self._out_of_time = True
+                return False
             self._found_entity_designator.writeable.write(person)
             self._navigation_state_machine.execute()
             self._robot.speech.speak("I am looking for {}. Is that you?".format(described_person(self._attributes)))
@@ -318,6 +339,9 @@ class Find(Action):
 
     def _start(self):
         self._asked = 0
+        self._out_of_time = False
+        if getattr(self, "_search_deadline", None):
+            self._search_deadline.writeable.write(self._deadline.earlier(self._time_to_ask()))
         unchecked = getattr(self, "_unchecked_attributes", [])
         if unchecked:
             self._robot.speech.speak(cannot_check_sentence(unchecked))
@@ -406,7 +430,11 @@ class Find(Action):
         jacket, and the 2 I asked said no. "
         """
         people, place = len(self._people_searched()), self._semantics.source_location.id
-        asked = ", and the {} I asked said no".format(self._asked) if self._asked else ", so I did not take anyone"
+        if self._out_of_time:
+            asked = (", the {} I asked said no, and I ran out of time to ask more".format(self._asked) if self._asked
+                     else ", and I ran out of time to ask them")
+        else:
+            asked = ", and the {} I asked said no".format(self._asked) if self._asked else ", so I did not take anyone"
         failed = " ({})".format(", ".join(self._perception_failures())) if self._perception_failures() else ""
         return " I saw {} {} in the {}, but I could not see whether {} {}{}{}. ".format(
             people, "person" if people == 1 else "people", place, "they are" if people == 1 else "any of them is",
