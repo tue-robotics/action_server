@@ -19,6 +19,7 @@ add_message_files(
    EntityRef.msg
    Fact.msg
    Holding.msg
+   SearchedPlace.msg
    StepOutcome.msg
 )
 

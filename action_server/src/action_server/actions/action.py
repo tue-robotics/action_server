@@ -60,6 +60,9 @@ class ActionResult(object):
         self.reason = reason
         #: The entities the action found or handled (action_server_msgs/EntityRef, see outcomes.entity_ref)
         self.entities = []
+        #: The places the action searched and what came of each, in order: (place, reason), the reason empty where it
+        #: found what it looked for, e.g. [("cabinet", "not_found"), ("dinner_table", "perception_failed")]
+        self.searched = []
 
     def fail(self, reason, message=None):
         """Mark the action as failed for a reason (outcomes.REASONS), with a message for the user if given"""

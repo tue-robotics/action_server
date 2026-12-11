@@ -3,16 +3,48 @@ import math
 import rospy
 
 from ed.entity import Entity
-from robot_smach_states.human_interaction import FindPersonInRoom
+from robot_smach_states.human_interaction import AskYesNo, FindPersonInRoom, PeopleSearchReport
 from robot_smach_states.navigation import Find as StatesFind, NavigateToWaypoint
 from robot_smach_states.util.designators import EdEntityDesignator, VariableDesignator
-from robot_smach_states.util.entity_descriptions import spoken_name
+from robot_smach_states.util.entity_descriptions import described_person, spoken_name
 from robot_smach_states.util.attribute_sources import person_attribute_sources, unjudgeable_attributes
 from .action import Action, ConfigurationData
 from ..facts import Fact
-from ..outcomes import NOT_FOUND, UNREACHABLE, entity_ref
+from ..outcomes import NOT_FOUND, PERCEPTION_FAILED, UNREACHABLE, entity_ref
 from .entity_description import resolve_entity_description
-from .util.unchecked import cannot_check_sentence, not_checked_sentence
+from .util.unchecked import cannot_check_sentence
+
+
+
+#: The reasons of a search that found nothing, the one that decides what to do next first: a place HERO could not look
+#: at, or not get to, may still hold the thing, so it outranks a place where it looked and did not see it (37u)
+FAILED_SEARCH_REASONS = (PERCEPTION_FAILED, UNREACHABLE, NOT_FOUND)
+
+
+def failed_search_reason(reasons):
+    """
+    The reason of a search that found nothing, from the reasons of the places it searched (FAILED_SEARCH_REASONS).
+
+    Example: ["not_found", "perception_failed"] -> "perception_failed"
+    """
+    return min(reasons, key=FAILED_SEARCH_REASONS.index)
+
+
+def searched_places(searches):
+    """
+    What came of each place, from what came of each search there (a place can have several areas, e.g. two shelves),
+    in the order searched: "" where the thing was found, else the reason of its searches (failed_search_reason).
+
+    Example: [("cabinet", "not_found"), ("cabinet", "perception_failed"), ("dinner_table", "not_found")]
+    -> [("cabinet", "perception_failed"), ("dinner_table", "not_found")]
+
+    :param searches: list of (place, reason): one per search, the reason "" where it found the thing
+    :return: list of (place, reason)
+    """
+    reasons = {}
+    for place, reason in searches:
+        reasons.setdefault(place, []).append(reason)
+    return [(place, "" if "" in found else failed_search_reason(found)) for place, found in reasons.items()]
 
 
 class Find(Action):
@@ -145,15 +177,18 @@ class Find(Action):
                 discard_other_labels = False
             else:
                 discard_other_labels = True
+            self._attributes = attributes
             self._unchecked_attributes = unjudgeable_attributes(attributes, person_attribute_sources(robot))
             self._found_entity_designator = VariableDesignator(resolve_type=Entity)
-            # Per found person, the attributes the search could not check (the VLM could not tell), to say so
-            self._unchecked_while_searching = VariableDesignator({}, resolve_type=dict)
+            # The people found with what the search could not check of them, and what failed in the perception: to
+            # ask them (37v) and to tell (37t)
+            self._search_report = VariableDesignator(PeopleSearchReport([], []), resolve_type=PeopleSearchReport)
             self._find_state_machines = [
                 FindPersonInRoom(robot, self._semantics.source_location.id, self._semantics.object.id,
                                  discard_other_labels, self._found_entity_designator.writeable,
                                  attributes=attributes,
-                                 unchecked_attributes_designator=self._unchecked_while_searching.writeable)]
+                                 search_report_designator=self._search_report.writeable)]
+            self._search_places = [(self._semantics.source_location.id, None)]
             self._config_result.context['location'] = {
                 'designator': EdEntityDesignator(self._robot, uuid=self._semantics.source_location.id)
             }
@@ -199,6 +234,8 @@ class Find(Action):
 
         location_designator = None
         self._find_state_machines = []
+        #: Per state machine, the place it searches and the designator of what failed in the perception there (37u)
+        self._search_places = []
         self._found_entity_designator = VariableDesignator(resolve_type=Entity)
         for loc, areas in self._areas.items():
             location_designator = EdEntityDesignator(self._robot, uuid=loc)
@@ -211,12 +248,15 @@ class Find(Action):
                 # Set up the Find state machine
                 rospy.loginfo("Setting up state machine with loc = {}, area = {}, nav_area = {}".format(loc, area,
                                                                                                         nav_area))
+                perception_failure = VariableDesignator("", resolve_type=str)
                 self._find_state_machines.append(StatesFind(robot=self._robot, knowledge=self._knowledge,
                                                             source_entity_designator=location_designator,
                                                             description_designator=description_designator,
                                                             area_name=area_designator,
                                                             navigation_area=navigation_area_designator,
-                                                            found_entity_designator=self._found_entity_designator))
+                                                            found_entity_designator=self._found_entity_designator,
+                                                            perception_failure_designator=perception_failure.writeable))
+                self._search_places.append((loc, perception_failure))
 
         self._config_result.context['object'] = {'designator': self._found_entity_designator,
                                                  'type': self._semantics.object.type,
@@ -240,28 +280,49 @@ class Find(Action):
         name = spoken_name(found, self._knowledge) if found is not None else None
         return name or self._semantics.object.type or self._semantics.object.category
 
-    def _not_checked_sentence(self):
-        """
-        What the search could not check of the person it found, for the result: every such attribute, also those no
-        source can judge (said before the search, so not spoken again); "" when it checked all.
+    def _people_searched(self):
+        """The people the person search found, each with what it could not check of them ([] for an object)"""
+        report = self._search_report.resolve() if getattr(self, "_search_report", None) else None
+        return report.people if report else []
 
-        Example: the VLM could not tell the garment -> " I could not check their garment. "
+    def _perception_failures(self):
+        """What failed in the perception during the person search ([] for an object: its search tells per place)"""
+        report = self._search_report.resolve() if getattr(self, "_search_report", None) else None
+        return report.perception_failures if report else []
+
+    def _someone_said_yes(self):
         """
-        found = self._found_entity_designator.resolve() if self._found_entity_designator else None
-        designator = getattr(self, "_unchecked_while_searching", None)
-        unchecked = (designator.resolve() or {}).get(found.uuid, []) if found is not None and designator else []
-        if not unchecked:
-            return ""
-        not_said = [name for name in unchecked if name not in getattr(self, "_unchecked_attributes", [])]
-        if not_said:
-            self._robot.speech.speak(not_checked_sentence(not_said))
-        return " {} ".format(not_checked_sentence(unchecked))
+        37v: when the search could not check everything of the people it found, HERO goes to them, nearest first, and
+        asks whether they are the person it looks for; at most as many as the robot asks (perception
+        people_to_ask_at_most). Who says yes is the found person.
+
+        Example: "the person wearing a jacket", the VLM could not tell anyone's garment -> HERO asks bob ("no"), then
+        carl ("yes"): True, carl found; self._asked == 2
+
+        :return: whether someone said yes; True without asking when everything of the first found was checked
+        """
+        might_fit = [person for person, unchecked in self._people_searched() if unchecked]
+        self._asked = 0
+        if not might_fit or might_fit[0] is not self._people_searched()[0][0]:
+            return True
+        for person in might_fit[:self._robot.perception.people_to_ask_at_most]:
+            if self._preempt_requested:
+                return False
+            self._found_entity_designator.writeable.write(person)
+            self._navigation_state_machine.execute()
+            self._robot.speech.speak("I am looking for {}. Is that you?".format(described_person(self._attributes)))
+            self._asked += 1
+            if AskYesNo(self._robot).execute() == "yes":
+                return True
+        return False
 
     def _start(self):
+        self._asked = 0
         unchecked = getattr(self, "_unchecked_attributes", [])
         if unchecked:
             self._robot.speech.speak(cannot_check_sentence(unchecked))
-        for fsm in self._find_state_machines:
+        failed_searches = []  # (place, reason) of every search that found nothing, 37u
+        for fsm, (place, perception_failure) in zip(self._find_state_machines, self._search_places):
             if self._preempt_requested:
                 return
             res = fsm.execute()
@@ -269,6 +330,9 @@ class Find(Action):
             location = None
             if self._semantics.source_location.id:
                 location = self._semantics.source_location.id
+
+            if res == 'found' and self._semantics.object.type == 'person' and not self._someone_said_yes():
+                res = 'not_confirmed'  # 37v: nobody of those who might fit said yes
 
             if res in ['succeeded', 'found']:
                 if self._semantics.object.type == 'person':
@@ -283,9 +347,12 @@ class Find(Action):
                             self._execute_result.message = " I found a person at the {}. ".format(location)
                         else:
                             self._execute_result.message = " I found a person. "
-                        self._execute_result.message += self._not_checked_sentence()
+                        if self._asked:
+                            self._execute_result.message += " They told me they are {}. ".format(
+                                described_person(self._attributes))
                     self._point_at_person(self._found_entity_designator.resolve())
-                    self._navigation_state_machine.execute()
+                    if not self._asked:  # HERO already went to who it asked
+                        self._navigation_state_machine.execute()
                     self._robot.speech.speak("Hi there!")
                 elif self._seen_before_id():
                     # The world model kept the id only when this look saw that same object again
@@ -305,30 +372,76 @@ class Find(Action):
                 self._execute_result.entities = [entity_ref(found)]
                 if found is not None and location:
                     self._effects = [Fact("at", found.uuid, location)]
+                self._execute_result.searched = searched_places(failed_searches + [(place, "")])
                 return
-            elif res == 'not_found':
-                self._execute_result.fail(NOT_FOUND)  # the message follows below
-                if self._semantics.object.type == "person":
+            elif res == 'perception_failed' or (res in ('not_found', 'not_confirmed') and self._perception_failures()):
+                failed_searches.append((place, PERCEPTION_FAILED))
+                rospy.logwarn("Find: could not look at the {}: {}".format(
+                    place, perception_failure.resolve() if perception_failure else ", ".join(self._perception_failures())))
+                self._robot.speech.speak("I could not look properly at the {}.".format(place))
+            elif res in ('not_found', 'not_confirmed'):
+                failed_searches.append((place, NOT_FOUND))
+                if res == 'not_confirmed':
+                    pass  # the people asked heard it
+                elif self._semantics.object.type == "person":
                     self._robot.speech.speak(" I don't see anyone here. ")
                 else:
                     self._robot.speech.speak("I don't see what I am looking for here.")
-
-                self._execute_result.message = " I couldn't find {} {} the {} ".format(
-                    self._semantics.object.id if self._semantics.object.id and not self._semantics.object.id == "None"
-                    else "a " + self._semantics.object.type if self._semantics.object.type else
-                    "a " + self._semantics.object.category,
-                    "in" if self._semantics.source_location.id in self._knowledge.location_rooms else "at",
-                    self._semantics.source_location.id
-                )
             else:
                 # The search did not get to look: mostly the drive there failed
-                self._execute_result.fail(UNREACHABLE)
-                self._robot.speech.speak(" I'm unable to inspect the {} ".format(self._semantics.source_location.id))
-                self._execute_result.message = " I was unable to inspect the {} to find {}. ".format(
-                    self._semantics.source_location.id,
-                    self._semantics.object.id if self._semantics.object.id else "a " + self._semantics.object.type if
-                    self._semantics.object.type else "a " + self._semantics.object.category
-                )
+                failed_searches.append((place, UNREACHABLE))
+                self._robot.speech.speak(" I'm unable to inspect the {} ".format(place))
+        if failed_searches:
+            places = searched_places(failed_searches)
+            self._execute_result.searched = places
+            self._execute_result.fail(failed_search_reason([reason for _, reason in places]),
+                                      self._failed_search_message(places))
+
+    def _nobody_confirmed_message(self):
+        """
+        What HERO tells when it saw people who might fit but nobody said yes (37v), and whether it could not see because
+        the perception failed (37t).
+
+        Example: " I saw 3 people in the kitchen, but I could not see whether any of them is the person wearing a
+        jacket, and the 2 I asked said no. "
+        """
+        people, place = len(self._people_searched()), self._semantics.source_location.id
+        asked = ", and the {} I asked said no".format(self._asked) if self._asked else ", so I did not take anyone"
+        failed = " ({})".format(", ".join(self._perception_failures())) if self._perception_failures() else ""
+        return " I saw {} {} in the {}, but I could not see whether {} {}{}{}. ".format(
+            people, "person" if people == 1 else "people", place, "they are" if people == 1 else "any of them is",
+            described_person(self._attributes), failed, asked)
+
+    def _searched_for(self):
+        """What the search looked for, as said: "anna", "a coke", "a drink" """
+        if self._semantics.object.id and self._semantics.object.id != "None":
+            return self._semantics.object.id
+        return "a " + (self._semantics.object.type or self._semantics.object.category)
+
+    def _failed_search_message(self, places):
+        """
+        What HERO tells about a search that found nothing (37u): where it looked and did not see it, where it could not
+        look and where it could not get to. When it looked everywhere: that it could not find it at the search's place.
+
+        Example: a coke in the kitchen, [("cabinet", "not_found"), ("dinner_table", "perception_failed")]
+        -> " I couldn't find a coke at the cabinet. I could not look at the dinner_table. "
+        Example: a coke in the kitchen, [("cabinet", "not_found"), ("dinner_table", "not_found")]
+        -> " I couldn't find a coke in the kitchen "
+
+        :param places: list of (place, reason), searched_places
+        """
+        if self._people_searched():
+            return self._nobody_confirmed_message()
+        if all(reason == NOT_FOUND for _, reason in places):
+            source = self._semantics.source_location.id
+            return " I couldn't find {} {} the {} ".format(
+                self._searched_for(), "in" if source in self._knowledge.location_rooms else "at", source)
+        sentences = {NOT_FOUND: "I couldn't find " + self._searched_for() + " at the {}.",
+                     PERCEPTION_FAILED: "I could not look at the {}.",
+                     UNREACHABLE: "I could not get to the {}."}
+        said = [sentences[reason].format(" and the ".join(place for place, r in places if r == reason))
+                for reason in (NOT_FOUND, PERCEPTION_FAILED, UNREACHABLE) if reason in [r for _, r in places]]
+        return " {} ".format(" ".join(said))
 
     def _cancel(self):
         for fsm in self._find_state_machines:

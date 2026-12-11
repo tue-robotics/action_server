@@ -4,7 +4,10 @@
 # move_base_flex or MoveIt), at the level of a task step. `cancelled` is actionlib's PREEMPTED, the others ABORTED.
 
 # Reasons a step did not succeed: a closed list, so that a planner can act on them
+# not_found: it looked and did not see it (it may have missed it); perception_failed: it could not look or could not
+# judge what it saw, because a perception module reported its own failure (no camera image, a model not answering)
 string REASON_NOT_FOUND=not_found
+string REASON_PERCEPTION_FAILED=perception_failed
 string REASON_UNREACHABLE=unreachable
 string REASON_GRASP_FAILED=grasp_failed
 string REASON_PLACE_FAILED=place_failed
@@ -25,3 +28,4 @@ string reason          # one of the reasons above; empty when the step succeeded
 EntityRef[] entities   # what the step found or handled, e.g. the apple it picked up
 string message         # what the robot says about this step, e.g. "I picked up the apple."
 Fact[] effects         # what the action promises to be true afterwards, as checked: e.g. (holding arm_center apple-3)
+SearchedPlace[] searched  # each place the step searched and what came of it, in order (find); empty otherwise

@@ -38,6 +38,14 @@ def _machine(result):
     return mock.Mock(execute=mock.Mock(return_value=result))
 
 
+def _searching(action, *results, places=None):
+    """Give the find action searches with these results, at these places (default: the action's source location), as
+    configure sets them up: per search a state machine, its place and what failed in the perception there"""
+    places = places or [action._semantics.source_location.id] * len(results)
+    action._find_state_machines = [_machine(result) for result in results]
+    action._search_places = [(place, mock.Mock(resolve=mock.Mock(return_value="no camera image"))) for place in places]
+
+
 class TestReasons(unittest.TestCase):
     def test_the_reasons_are_the_closed_list_of_the_message(self):
         in_message = {v for k, v in vars(StepOutcome).items() if k.startswith("REASON_")}
@@ -52,6 +60,13 @@ class TestReasons(unittest.TestCase):
         self.assertEqual(("find", True, "", "I found a apple"),
                          (outcome.action, outcome.succeeded, outcome.reason, outcome.message))
         self.assertEqual([("apple-3", "apple")], [(e.id, e.type) for e in outcome.entities])
+
+    def test_a_step_keeps_what_came_of_each_place_it_searched(self):
+        result = ActionResult(succeeded=False, reason=outcomes.PERCEPTION_FAILED)
+        result.searched = [("cabinet", outcomes.NOT_FOUND), ("dinner_table", outcomes.PERCEPTION_FAILED)]
+        outcome = outcomes.step_outcome("find", result)
+        self.assertEqual([("cabinet", "not_found"), ("dinner_table", "perception_failed")],
+                         [(p.place, p.reason) for p in outcome.searched])
 
     def test_held_lists_the_arms_that_hold_something(self):
         robot = SimpleNamespace(_arms={"left": arm_holding(APPLE), "right": arm_holding(None)})
@@ -130,53 +145,128 @@ class TestActionReasons(unittest.TestCase):
         action._semantics = SimpleNamespace(object=SimpleNamespace(type="apple", id=None, category=None),
                                             source_location=SimpleNamespace(id="dinner_table"))
         action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=APPLE))
-        action._find_state_machines = [_machine("not_found")]
+        _searching(action, "not_found")
         self.assertFailed(outcomes.NOT_FOUND, self._run(action))
 
         action._execute_result = ActionResult()
-        action._find_state_machines = [_machine("failed")]  # it did not get to look
+        _searching(action, "failed")  # it did not get to look
         self.assertFailed(outcomes.UNREACHABLE, self._run(action))
 
         action._execute_result = ActionResult()
-        action._find_state_machines = [_machine("found")]
+        _searching(action, "found")
         result = self._run(action)
         self.assertTrue(result.succeeded)
         self.assertEqual(["apple-3"], [e.id for e in result.entities])
 
-    def test_find_a_described_person_says_what_the_search_could_not_check(self):
+    def _find_coke_in_the_kitchen(self, results, places):
+        action = find.Find()
+        action._semantics = SimpleNamespace(object=SimpleNamespace(type="coke", id=None, category=None),
+                                            source_location=SimpleNamespace(id="kitchen"))
+        action._knowledge = SimpleNamespace(location_rooms=["kitchen"], object_names=["coke"], object_categories=[],
+                                            location_names=["cabinet", "dinner_table"])
+        action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=APPLE))
+        _searching(action, *results, places=places)
+        return self._run(action)
+
+    def test_find_tells_what_came_of_each_place(self):
+        """37u: no coke on the cabinet, the dinner table's segmentation failed: the coke may be there"""
+        result = self._find_coke_in_the_kitchen(["not_found", "perception_failed"], ["cabinet", "dinner_table"])
+        self.assertFailed(outcomes.PERCEPTION_FAILED, result)
+        self.assertEqual([("cabinet", "not_found"), ("dinner_table", "perception_failed")], result.searched)
+        self.assertEqual(" I couldn't find a coke at the cabinet. I could not look at the dinner_table. ",
+                         result.message)
+
+    def test_a_place_with_several_areas_counts_its_worst(self):
+        result = self._find_coke_in_the_kitchen(["not_found", "failed", "not_found"],
+                                                ["cabinet", "cabinet", "dinner_table"])
+        self.assertFailed(outcomes.UNREACHABLE, result)
+        self.assertEqual([("cabinet", "unreachable"), ("dinner_table", "not_found")], result.searched)
+
+    def test_looked_everywhere_and_saw_none_is_not_found_as_before(self):
+        result = self._find_coke_in_the_kitchen(["not_found", "not_found"], ["cabinet", "dinner_table"])
+        self.assertFailed(outcomes.NOT_FOUND, result)
+        self.assertEqual(" I couldn't find a coke in the kitchen ", result.message)
+
+    def test_found_after_a_place_that_failed(self):
+        result = self._find_coke_in_the_kitchen(["perception_failed", "succeeded"], ["cabinet", "dinner_table"])
+        self.assertTrue(result.succeeded)
+        self.assertEqual("", result.reason)
+        self.assertEqual([("cabinet", "perception_failed"), ("dinner_table", "")], result.searched)
+
+    def _find_the_person_in_a_jacket(self, people, answers, failures=(), ask_at_most=2):
         """
-        What the search could not check of the person found is in the result for the planner, all of it, and HERO says
-        what it did not say before the search (37r; B3: an attribute without a source was missing from the result)
+        37v: the search found these people (uuid, unchecked attributes), nearest first; HERO asks those who might fit,
+        who answer in turn
         """
+        from robot_smach_states.human_interaction.find_people_in_room import PeopleSearchReport
         from robot_smach_states.util.designators import VariableDesignator
 
-        for unchecked, before, in_result, spoken in [
-            (["garment"], [], "I could not check their garment.", "I could not check their garment."),
-            ([], [], "", ""),
-            (["garment"], ["garment"], "I could not check their garment.", ""),  # no source: said before the search
-            (["garment", "pose"], ["garment"], "I could not check their garment or pose.",
-             "I could not check their pose."),
-        ]:  # fmt: skip
-            action = find.Find()
-            action._semantics = SimpleNamespace(object=SimpleNamespace(type="person", id=None, category=None),
-                                                source_location=SimpleNamespace(id="kitchen"))
-            found = SimpleNamespace(uuid="person-7", etype="person")
-            action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=found))
-            action._unchecked_while_searching = VariableDesignator({"person-7": unchecked}, resolve_type=dict)
-            action._unchecked_attributes = before
-            action._point_at_person = mock.Mock()
-            action._navigation_state_machine = _machine("arrived")
-            action._find_state_machines = [_machine("found")]
-            self.robot = mock.MagicMock()
+        action = find.Find()
+        action._semantics = SimpleNamespace(object=SimpleNamespace(type="person", id=None, category=None),
+                                            source_location=SimpleNamespace(id="kitchen"))
+        action._knowledge = SimpleNamespace(location_rooms=["kitchen"])
+        action._attributes = {"garment": "jacket"}
+        entities = {uuid: SimpleNamespace(uuid=uuid, etype="person") for uuid, _ in people}
+        action._search_report = VariableDesignator(
+            PeopleSearchReport([(entities[uuid], unchecked) for uuid, unchecked in people], list(failures)),
+            resolve_type=PeopleSearchReport)  # fmt: skip
+        action._found_entity_designator = VariableDesignator(entities[people[0][0]], resolve_type=SimpleNamespace)
+        action._point_at_person = mock.Mock()
+        action._navigation_state_machine = _machine("arrived")
+        _searching(action, "found")
+        self.robot.perception.people_to_ask_at_most = ask_at_most
+        with mock.patch.object(find, "AskYesNo") as ask:
+            ask.return_value.execute.side_effect = list(answers)
             result = self._run(action)
-            self.assertTrue(result.succeeded)
-            self.assertIn("I found a person at the kitchen.", result.message)
-            said = [c[0][0] for c in self.robot.speech.speak.call_args_list if "could not check" in c[0][0]]
-            self.assertEqual([spoken] if spoken else [], said, unchecked)
-            if in_result:
-                self.assertIn(in_result, result.message)
-            else:
-                self.assertNotIn("could not check", result.message)
+        self.asked = [c[0][0] for c in self.robot.speech.speak.call_args_list if "Is that you?" in c[0][0]]
+        return action, result
+
+    def test_a_person_of_whom_everything_was_checked_is_not_asked(self):
+        action, result = self._find_the_person_in_a_jacket([("anna", []), ("bob", ["garment"])], [])
+        self.assertTrue(result.succeeded)
+        self.assertEqual([], self.asked)
+        self.assertEqual("anna", action._found_entity_designator.resolve().uuid)
+
+    def test_who_might_fit_is_asked_nearest_first_and_who_says_yes_is_found(self):
+        action, result = self._find_the_person_in_a_jacket([("bob", ["garment"]), ("carl", ["garment"])], ["no", "yes"])
+        self.assertTrue(result.succeeded)
+        self.assertEqual("carl", action._found_entity_designator.resolve().uuid)
+        self.assertEqual(["I am looking for the person wearing a jacket. Is that you?"] * 2, self.asked)
+        self.assertIn("They told me they are the person wearing a jacket.", result.message)
+
+    def test_nobody_says_yes_is_not_found_and_says_why(self):
+        _, result = self._find_the_person_in_a_jacket(
+            [("bob", ["garment"]), ("carl", ["garment"]), ("anna", ["garment"])], ["no", "no_result"])
+        self.assertFailed(outcomes.NOT_FOUND, result)
+        self.assertEqual(2, len(self.asked))  # the robot's limit
+        self.assertEqual(" I saw 3 people in the kitchen, but I could not see whether any of them is the person "
+                         "wearing a jacket, and the 2 I asked said no. ", result.message)
+
+    def test_nobody_says_yes_while_the_vlm_failed_is_a_perception_failure(self):
+        _, result = self._find_the_person_in_a_jacket([("bob", ["garment"])], ["no"],
+                                                      failures=["the VLM: no model server"])
+        self.assertFailed(outcomes.PERCEPTION_FAILED, result)
+        self.assertEqual([("kitchen", "perception_failed")], result.searched)
+        self.assertIn("(the VLM: no model server)", result.message)
+
+    def test_a_robot_that_asks_nobody_takes_nobody_on_a_guess(self):
+        _, result = self._find_the_person_in_a_jacket([("bob", ["garment"])], [], ask_at_most=0)
+        self.assertFailed(outcomes.NOT_FOUND, result)
+        self.assertEqual([], self.asked)
+        self.assertIn("so I did not take anyone", result.message)
+
+    def test_find_a_described_person_nobody_fits(self):
+        """Pinned before area 10: a person search that fails is not_found, said and in the result"""
+        action = find.Find()
+        action._semantics = SimpleNamespace(object=SimpleNamespace(type="person", id=None, category=None),
+                                            source_location=SimpleNamespace(id="kitchen"))
+        action._knowledge = SimpleNamespace(location_rooms=["kitchen"])
+        action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=None))
+        _searching(action, "not_found")
+        result = self._run(action)
+        self.assertFailed(outcomes.NOT_FOUND, result)
+        self.assertEqual(" I couldn't find a person in the kitchen ", result.message)
+        self.robot.speech.speak.assert_called_once_with(" I don't see anyone here. ")
 
     def test_find_says_whether_it_found_the_object_seen_before(self):
         """An anchor (3f): the world model kept the id only when this look saw that object again"""
@@ -188,7 +278,7 @@ class TestActionReasons(unittest.TestCase):
                                                 source_location=SimpleNamespace(id="dinner_table"))
             found = SimpleNamespace(uuid=found_id, etype="apple")
             action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=found))
-            action._find_state_machines = [_machine("found")]
+            _searching(action, "found")
             result = self._run(action)
             self.assertTrue(result.succeeded)
             self.assertIn(said, result.message)

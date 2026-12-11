@@ -83,6 +83,8 @@ def describe_outcomes(action, outcomes):
     Example: "pick-up", [find succeeded, pick-up failed grasp_failed]
     -> "failed, grasp_failed; handled apple-3 (apple); (at apple-3 dinner_table) true; (holding arm_center apple-3) false"
     Example: "hand-over", [navigate-to failed unreachable] -> "failed, unreachable in navigate-to"
+    Example: "find", [find failed perception_failed, searched cabinet not_found, dinner_table perception_failed]
+    -> "failed, perception_failed; searched cabinet not_found, dinner_table perception_failed"
     Example: "hand-over", [] -> "not run"
 
     :param action: the action of the planned step, e.g. "hand-over"
@@ -102,6 +104,9 @@ def describe_outcomes(action, outcomes):
             entities.append(entity)
     if entities:
         parts.append("handled " + ", ".join("{} ({})".format(e.id, e.type) if e.type else e.id for e in entities))
+    searched = [p for o in outcomes for p in o.searched]
+    if searched:
+        parts.append("searched " + ", ".join("{} {}".format(p.place, p.reason or "found") for p in searched))
     parts += ["({} {}) {}".format(e.predicate, " ".join(e.arguments), _STATES.get(e.state, "unknown"))
               for o in outcomes for e in o.effects]
     return "; ".join(parts)

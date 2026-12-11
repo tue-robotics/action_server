@@ -65,10 +65,11 @@ def _person_search(action):
 
 def _search_reports_to_find(action):
     """
-    Whether what the person search writes about the attributes it could not check reaches the find action, which says
-    them (review B8): every FindPeople inside the find's state machine writes a probe, the action must read it back.
+    Whether the person search's report reaches the find action, which asks the people who might fit and tells what
+    failed (review B8, 37t, 37v): every FindPeople inside the find's state machine writes a probe, the action must read
+    it back.
     """
-    from robot_smach_states.human_interaction.find_people_in_room import FindPeople
+    from robot_smach_states.human_interaction.find_people_in_room import FindPeople, PeopleSearchReport
 
     def searches(state):
         if isinstance(state, FindPeople):
@@ -76,9 +77,10 @@ def _search_reports_to_find(action):
         return [found for child in getattr(state, "get_children", dict)().values() for found in searches(child)]
 
     states = searches(action._find_state_machines[0])
+    probe = PeopleSearchReport([("probe", ["garment"])], ["no camera image"])
     for state in states:
-        state._unchecked_attributes_designator.write({"probe": ["garment"]})
-    return bool(states) and action._unchecked_while_searching.resolve() == {"probe": ["garment"]}
+        state._search_report_designator.write(probe)
+    return bool(states) and action._search_report.resolve() == probe
 
 
 def _hold(robot, holding):

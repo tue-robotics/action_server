@@ -297,6 +297,19 @@ class TestDescribeWhatHappened(unittest.TestCase):
         self.assertEqual("1. hand-over(object=apple, person=operator): failed, unreachable in navigate-to",
                          describe_history([ExecutedTask(steps, outcomes, [])])[1])
 
+    def test_what_came_of_each_place_a_find_searched_is_told(self):
+        """37u: the planner can retry only the place HERO could not look at"""
+        from action_server_msgs.msg import SearchedPlace, StepOutcome
+        from action_server.llm import ExecutedTask
+        from action_server.llm.planner import describe_history
+        steps = [step("find", object="coke", source="kitchen")]
+        outcomes = [StepOutcome(action="find", step=1, succeeded=False, reason="perception_failed",
+                                searched=[SearchedPlace("cabinet", "not_found"),
+                                          SearchedPlace("dinner_table", "perception_failed")])]
+        self.assertEqual("1. find(object=coke, source=kitchen): failed, perception_failed; "
+                         "searched cabinet not_found, dinner_table perception_failed",
+                         describe_history([ExecutedTask(steps, outcomes, [])])[1])
+
     def test_every_try_is_told_and_what_is_outside_the_steps(self):
         from action_server_msgs.msg import StepOutcome
         from action_server.llm import ExecutedTask

@@ -191,6 +191,7 @@ class TestDeclaredEffects(unittest.TestCase):
                                             source_location=SimpleNamespace(id="dinner_table"))
         action._found_entity_designator = mock.Mock(resolve=mock.Mock(return_value=APPLE))
         action._find_state_machines = [mock.Mock(execute=mock.Mock(return_value="found"))]
+        action._search_places = [("dinner_table", None)]
         action._start()
         self.assertEqual([Fact("at", "apple-3", "dinner_table")], action.effects())
 

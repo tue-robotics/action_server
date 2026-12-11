@@ -20,9 +20,10 @@ list in the message, as actionlib's GoalStatus (SUCCEEDED, ABORTED, PREEMPTED) w
 planning a motion); there is no standard list for the steps of a task, so the reasons are ours, kept at the level a
 task planner can act on. In actionlib terms: `cancelled` is PREEMPTED, every other reason is ABORTED.
 """
-from action_server_msgs.msg import EntityRef, Holding, StepOutcome
+from action_server_msgs.msg import EntityRef, Holding, SearchedPlace, StepOutcome
 
 NOT_FOUND = StepOutcome.REASON_NOT_FOUND
+PERCEPTION_FAILED = StepOutcome.REASON_PERCEPTION_FAILED
 UNREACHABLE = StepOutcome.REASON_UNREACHABLE
 GRASP_FAILED = StepOutcome.REASON_GRASP_FAILED
 PLACE_FAILED = StepOutcome.REASON_PLACE_FAILED
@@ -35,12 +36,13 @@ CANCELLED = StepOutcome.REASON_CANCELLED
 CRASHED = StepOutcome.REASON_CRASHED
 
 #: Every reason, in the order of the message
-REASONS = (NOT_FOUND, UNREACHABLE, GRASP_FAILED, PLACE_FAILED, GRIPPER_FULL, PERSON_LOST, NO_ANSWER, NOT_POSSIBLE,
+REASONS = (NOT_FOUND, PERCEPTION_FAILED, UNREACHABLE, GRASP_FAILED, PLACE_FAILED, GRIPPER_FULL, PERSON_LOST, NO_ANSWER, NOT_POSSIBLE,
            TIMEOUT, CANCELLED, CRASHED)
 
 #: What the robot says about a failed step when the action itself said nothing about it
 REASON_SENTENCES = {
     NOT_FOUND: "I could not find what I was looking for.",
+    PERCEPTION_FAILED: "I could not see properly: my camera or my recognition failed.",
     UNREACHABLE: "I could not get there.",
     GRASP_FAILED: "I could not grasp it.",
     PLACE_FAILED: "I could not put it down.",
@@ -98,7 +100,8 @@ def step_outcome(action, result, step=0):
     return StepOutcome(action=action, step=step, succeeded=bool(result.succeeded),
                        reason="" if result.succeeded else result.reason,
                        entities=[e for e in result.entities if e is not None],
-                       message=(result.message or "").strip())
+                       message=(result.message or "").strip(),
+                       searched=[SearchedPlace(place=place, reason=reason) for place, reason in result.searched])
 
 
 def failed_outcome(action, reason, message="", entities=(), step=0):
