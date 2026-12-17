@@ -186,7 +186,7 @@ def compare(expected, detections, knowledge, vlm_run=None, vlm_view="crop", out=
     counts = defaultdict(lambda: defaultdict(int))
     for photo, entry in expected["photos"].items():
         for subject in entry.get("subjects") or []:
-            if not subject.get("describe") or subject["kind"] not in photo_eval.DESCRIBE_SUBJECT:
+            if not subject.get("describe") or subject["kind"] not in photo_eval.DESCRIBED_KINDS:
                 continue
             answers = network_answers(subject, photo_eval.best_detection(subject, detections.get(photo, [])), knowledge)
             for name, accepted in subject["describe"].items():

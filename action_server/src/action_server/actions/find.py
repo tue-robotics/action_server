@@ -6,14 +6,15 @@ from ed.entity import Entity
 from robot_smach_states.human_interaction import AskYesNo, FindPersonInRoom, PeopleSearchReport
 from robot_smach_states.navigation import Find as StatesFind, NavigateToWaypoint
 from robot_smach_states.util.designators import EdEntityDesignator, VariableDesignator
-from robot_smach_states.util.entity_descriptions import described_person, spoken_name
+from robot_smach_states.util.entity_descriptions import described_person, spoken_name, spoken_place, with_article
 from robot_smach_states.util.attribute_sources import person_attribute_sources, unjudgeable_attributes
 from robot_skills.util.deadline import Deadline
+from ..llm.schema import SOMEONE
 from .action import Action, ConfigurationData
 from ..facts import Fact
-from ..outcomes import NOT_FOUND, PERCEPTION_FAILED, UNREACHABLE, entity_ref
+from ..outcomes import NOT_FOUND, PERCEPTION_FAILED, TIMEOUT, UNREACHABLE, entity_ref
 from .entity_description import resolve_entity_description
-from .util.unchecked import cannot_check_sentence
+from .util.unchecked import cannot_check_sentence, not_checked_sentence
 
 
 
@@ -64,6 +65,12 @@ class Find(Action):
         # TODO: change this to a python dictionary schema
         self._required_field_prompts = {'object': " What exactly would you like me to find? "}
         self._required_skills = ['head', 'base', 'speech']  # ToDO: Still calls rightArm directly
+        # Set for a person search in _configure; none for an object search
+        self._attributes = None
+        self._unchecked_attributes = []
+        self._search_report = None
+        self._search_deadline = None
+        self._navigation_state_machine = None
 
     def _point_at_person(self, person):
         pose_base_link = self._robot.tf_buffer.transform(person.pose, self._robot.base_link_frame)
@@ -173,11 +180,12 @@ class Find(Action):
 
             # person in room: by name, by attributes ("the waving person": the nearest one who fits), or the closest
             attributes = None if self._semantics.object.id else self._semantics.object.attributes
-            if not self._semantics.object.id:
-                self._semantics.object.id = 'someone'
-                discard_other_labels = False
-            else:
-                discard_other_labels = True
+            self._required_skills = self._required_skills + ['hmi']  # to ask "is that you?" (37v)
+            if not self._check_skills(robot):
+                return
+            # an unnamed person keeps no id (what HERO tells says "a person" or the description); the search takes
+            # the label SOMEONE and then judges no face labels
+            discard_other_labels = bool(self._semantics.object.id)
             self._attributes = attributes
             self._unchecked_attributes = unjudgeable_attributes(attributes, person_attribute_sources(robot))
             self._found_entity_designator = VariableDesignator(resolve_type=Entity)
@@ -187,11 +195,12 @@ class Find(Action):
             # When the search must end, written at the start (37y): before the step's deadline, keeping time to ask
             self._search_deadline = VariableDesignator(Deadline.never(), resolve_type=Deadline)
             self._find_state_machines = [
-                FindPersonInRoom(robot, self._semantics.source_location.id, self._semantics.object.id,
+                FindPersonInRoom(robot, self._semantics.source_location.id, self._semantics.object.id or SOMEONE,
                                  discard_other_labels, self._found_entity_designator.writeable,
                                  attributes=attributes,
                                  search_report_designator=self._search_report.writeable,
-                                 deadline_designator=self._search_deadline)]
+                                 deadline_designator=self._search_deadline,
+                                 search_timeout=float("inf"))]  # by description: the step's deadline bounds it (37z)
             self._search_places = [(self._semantics.source_location.id, None)]
             self._config_result.context['location'] = {
                 'designator': EdEntityDesignator(self._robot, uuid=self._semantics.source_location.id)
@@ -204,11 +213,11 @@ class Find(Action):
             self._config_result.context['object']['designator'] = self._found_entity_designator
             self._config_result.succeeded = True
 
-            # TODO: Robocup hack to make sure the robot moves to the found person
+            # To the person found, or to each person it asks (37v), within the robot's approach distance
             self._navigation_state_machine = NavigateToWaypoint(
                 self._robot,
                 waypoint_designator=self._found_entity_designator,
-                radius=1.0,
+                radius=self._robot.base.approach_distance,
                 look_at_designator=self._found_entity_designator
             )
             return
@@ -284,14 +293,30 @@ class Find(Action):
         name = spoken_name(found, self._knowledge) if found is not None else None
         return name or self._semantics.object.type or self._semantics.object.category
 
+    def _found_person_said(self):
+        """
+        How the person found is told: by what the robot checked of them ("the person wearing a jacket"); "a person"
+        when it checked nothing of them, or when they said yes (then what they told follows).
+
+        Example: {"garment": "jacket", "gesture": "waving"}, the garment unchecked -> "the person who is waving"
+        """
+        if not self._attributes or self._asked:
+            return "a person"
+        found = self._found_entity_designator.resolve()
+        found_id = found.uuid if found is not None else None
+        unchecked = set(self._unchecked_attributes).union(*[
+            set(not_seen) for person, not_seen in self._people_searched() if person.uuid == found_id])  # fmt: skip
+        checked = {name: value for name, value in self._attributes.items() if value and name not in unchecked}
+        return described_person(checked) if checked else "a person"
+
     def _people_searched(self):
         """The people the person search found, each with what it could not check of them ([] for an object)"""
-        report = self._search_report.resolve() if getattr(self, "_search_report", None) else None
+        report = self._search_report.resolve() if self._search_report else None
         return report.people if report else []
 
     def _perception_failures(self):
         """What failed in the perception during the person search ([] for an object: its search tells per place)"""
-        report = self._search_report.resolve() if getattr(self, "_search_report", None) else None
+        report = self._search_report.resolve() if self._search_report else None
         return report.perception_failures if report else []
 
     def _time_to_ask(self):
@@ -319,8 +344,9 @@ class Find(Action):
 
         :return: whether someone said yes; True without asking when everything of the first found was checked
         """
-        might_fit = [person for person, unchecked in self._people_searched() if unchecked]
-        self._asked = 0
+        cannot_see = set(self._unchecked_attributes)
+        might_fit = [person for person, unchecked in self._people_searched() if set(unchecked) - cannot_see]
+        self._asked, self._unanswered = 0, 0
         if not might_fit or might_fit[0] is not self._people_searched()[0][0]:
             return True
         for person in might_fit[:self._robot.perception.people_to_ask_at_most]:
@@ -331,23 +357,30 @@ class Find(Action):
                 return False
             self._found_entity_designator.writeable.write(person)
             self._navigation_state_machine.execute()
+            if self._preempt_requested:  # stopped while driving to them: ask nobody (the server waits only so long)
+                return False
             self._robot.speech.speak("I am looking for {}. Is that you?".format(described_person(self._attributes)))
             self._asked += 1
-            if AskYesNo(self._robot).execute() == "yes":
+            answer = AskYesNo(self._robot).execute()
+            if answer == "yes":
                 return True
+            self._unanswered += answer != "no"
         return False
 
     def _start(self):
-        self._asked = 0
+        self._asked, self._unanswered = 0, 0
         self._out_of_time = False
-        if getattr(self, "_search_deadline", None):
+        if self._search_deadline:
             self._search_deadline.writeable.write(self._deadline.earlier(self._time_to_ask()))
-        unchecked = getattr(self, "_unchecked_attributes", [])
+        unchecked = self._unchecked_attributes
         if unchecked:
             self._robot.speech.speak(cannot_check_sentence(unchecked))
         failed_searches = []  # (place, reason) of every search that found nothing, 37u
-        for fsm, (place, perception_failure) in zip(self._find_state_machines, self._search_places):
+        for i, (fsm, (place, perception_failure)) in enumerate(zip(self._find_state_machines, self._search_places)):
             if self._preempt_requested:
+                return
+            if self._deadline.passed():  # a malfunction (37z): say what was not looked at
+                self._fail_out_of_time(failed_searches, self._search_places[i:])
                 return
             res = fsm.execute()
 
@@ -357,23 +390,31 @@ class Find(Action):
 
             if res == 'found' and self._semantics.object.type == 'person' and not self._someone_said_yes():
                 res = 'not_confirmed'  # 37v: nobody of those who might fit said yes
+            if self._preempt_requested:
+                return
 
             if res in ['succeeded', 'found']:
                 if self._semantics.object.type == 'person':
                     if self._semantics.object.id:
                         if location:
-                            self._execute_result.message = " I found {} at the {}. ".format(self._semantics.object.id,
-                                                                                            location)
+                            self._execute_result.message = " I found {} {} the {}. ".format(self._semantics.object.id,
+                                                                                            self._in_or_at(),
+                                                                                            self._spoken(location))
                         else:
                             self._execute_result.message = " I found {}. ".format(self._semantics.object.id)
                     else:
+                        found = self._found_person_said()
                         if location:
-                            self._execute_result.message = " I found a person at the {}. ".format(location)
+                            self._execute_result.message = " I found {} {} the {}. ".format(found, self._in_or_at(),
+                                                                                            self._spoken(location))
                         else:
-                            self._execute_result.message = " I found a person. "
+                            self._execute_result.message = " I found {}. ".format(found)
                         if self._asked:
                             self._execute_result.message += " They told me they are {}. ".format(
                                 described_person(self._attributes))
+                        elif self._unchecked_attributes:
+                            self._execute_result.message += " {} ".format(
+                                not_checked_sentence(self._unchecked_attributes))
                     self._point_at_person(self._found_entity_designator.resolve())
                     if not self._asked:  # HERO already went to who it asked
                         self._navigation_state_machine.execute()
@@ -388,8 +429,8 @@ class Find(Action):
                     self._robot.speech.speak(sentence)
                     self._execute_result.message = " {}. ".format(sentence)
                 else:
-                    self._robot.speech.speak("Hey, I found a {}!".format(self._found_name()))
-                    self._execute_result.message = " I found a {} ".format(self._found_name())
+                    self._robot.speech.speak("Hey, I found {}!".format(with_article(self._found_name())))
+                    self._execute_result.message = " I found {} ".format(with_article(self._found_name()))
                 self._execute_result.succeeded = True
                 self._execute_result.reason = ""  # an earlier place of the search may have failed
                 found = self._found_entity_designator.resolve()
@@ -402,7 +443,7 @@ class Find(Action):
                 failed_searches.append((place, PERCEPTION_FAILED))
                 rospy.logwarn("Find: could not look at the {}: {}".format(
                     place, perception_failure.resolve() if perception_failure else ", ".join(self._perception_failures())))
-                self._robot.speech.speak("I could not look properly at the {}.".format(place))
+                self._robot.speech.speak("I could not look properly at the {}.".format(self._spoken(place)))
             elif res in ('not_found', 'not_confirmed'):
                 failed_searches.append((place, NOT_FOUND))
                 if res == 'not_confirmed':
@@ -414,12 +455,73 @@ class Find(Action):
             else:
                 # The search did not get to look: mostly the drive there failed
                 failed_searches.append((place, UNREACHABLE))
-                self._robot.speech.speak(" I'm unable to inspect the {} ".format(place))
-        if failed_searches:
+                self._robot.speech.speak(" I'm unable to inspect the {} ".format(self._spoken(place)))
+            # what came of each place so far, also for a step stopped later (the server reports it, 37u)
+            self._execute_result.searched = self._finished_places(failed_searches, self._search_places[i + 1:])
+        if not self._find_state_machines:  # 37z: a room with no place the robot knows to search
+            self._execute_result.searched = []
+            self._execute_result.fail(NOT_FOUND, " I know no place {} the {} to look for {}. ".format(
+                self._in_or_at(), self._spoken(self._semantics.source_location.id), self._searched_for()))
+            return
+        if self._search_out_of_time():  # the person search did not look everywhere in the room
+            self._fail_out_of_time(failed_searches, self._search_places)
+        elif failed_searches:
             places = searched_places(failed_searches)
             self._execute_result.searched = places
             self._execute_result.fail(failed_search_reason([reason for _, reason in places]),
                                       self._failed_search_message(places))
+
+    def _search_out_of_time(self):
+        """Whether the person search ended before it had looked everywhere (its report, 37z)"""
+        report = self._search_report.resolve() if self._search_report else None
+        return bool(report and report.out_of_time)
+
+    def _fail_out_of_time(self, failed_searches, left):
+        """
+        The step ran out of time, a malfunction (37z): `timeout`, what came of the places it looked at everywhere, and
+        what it did not look at (all of).
+
+        Example: a coke in the kitchen, the cabinet searched, no time for the dinner table -> timeout, searched
+            [("cabinet", "not_found")], " I couldn't find a coke at the cabinet. I ran out of time before I looked at
+            the dinner table. "
+
+        :param failed_searches: (place, reason) of the searches made
+        :param left: (place, perception failure) of the searches not made, or not to the end (search_places)
+        """
+        places = self._finished_places(failed_searches, left)
+        self._execute_result.searched = places
+        started = {place for place, _ in failed_searches}
+        not_finished = list(dict.fromkeys(place for place, _ in left))  # in order, each place once
+        if self._people_searched():
+            said = self._nobody_confirmed_message().strip()
+        else:
+            said = self._place_sentences(places)
+        before = [("everywhere {} the {}" if place in started else "{} the {}").format(self._in_or_at(place),
+                                                                                     self._spoken(place))
+                  for place in not_finished]  # fmt: skip
+        self._execute_result.fail(TIMEOUT, " {} ".format(" ".join(filter(None, [
+            said, "I ran out of time before I looked {}.".format(" and ".join(before))]))))
+
+    @staticmethod
+    def _finished_places(failed_searches, left):
+        """
+        What came of each place searched to the end: searched_places, without the places with searches left (a
+        place can have several areas, e.g. two shelves), which were not searched everywhere.
+
+        Example: [("cabinet", "not_found"), ("table", "not_found")], with a shelf of the table left ->
+            [("cabinet", "not_found")]
+        """
+        not_finished = {place for place, _ in left}
+        return [(place, reason) for place, reason in searched_places(failed_searches) if place not in not_finished]
+
+    def _spoken(self, place):
+        """A place as HERO says it (entity_descriptions.spoken_place): "dinner table" """
+        return spoken_place(place, self._knowledge)
+
+    def _in_or_at(self, place=None):
+        """ "in" for a room, "at" for furniture; default the place the find looks for it"""
+        place = self._semantics.source_location.id if place is None else place
+        return "in" if place in self._knowledge.location_rooms else "at"
 
     def _nobody_confirmed_message(self):
         """
@@ -429,22 +531,36 @@ class Find(Action):
         Example: " I saw 3 people in the kitchen, but I could not see whether any of them is the person wearing a
         jacket, and the 2 I asked said no. "
         """
-        people, place = len(self._people_searched()), self._semantics.source_location.id
+        people, place = len(self._people_searched()), self._spoken(self._semantics.source_location.id)
         if self._out_of_time:
-            asked = (", the {} I asked said no, and I ran out of time to ask more".format(self._asked) if self._asked
+            asked = (", {}, and I ran out of time to ask more".format(self._answers()) if self._asked
                      else ", and I ran out of time to ask them")
         else:
-            asked = ", and the {} I asked said no".format(self._asked) if self._asked else ", so I did not take anyone"
-        failed = " ({})".format(", ".join(self._perception_failures())) if self._perception_failures() else ""
+            asked = ", and {}".format(self._answers()) if self._asked else ", so I did not take anyone"
+        # what failed is in the log and the step's reason; spoken, a short sentence (the area 11 simulation)
+        failed = ", because part of my perception failed" if self._perception_failures() else ""
         return " I saw {} {} in the {}, but I could not see whether {} {}{}{}. ".format(
             people, "person" if people == 1 else "people", place, "they are" if people == 1 else "any of them is",
             described_person(self._attributes), failed, asked)
+
+    def _answers(self):
+        """
+        What the people HERO asked answered, as said.
+
+        Example: asked 2, 1 did not answer -> "of the 2 I asked, 1 said no and 1 did not answer"
+        """
+        no = self._asked - self._unanswered
+        if not self._unanswered:
+            return "the {} I asked said no".format(self._asked)
+        if not no:
+            return "the {} I asked did not answer".format(self._asked)
+        return "of the {} I asked, {} said no and {} did not answer".format(self._asked, no, self._unanswered)
 
     def _searched_for(self):
         """What the search looked for, as said: "anna", "a coke", "a drink" """
         if self._semantics.object.id and self._semantics.object.id != "None":
             return self._semantics.object.id
-        return "a " + (self._semantics.object.type or self._semantics.object.category)
+        return with_article(self._semantics.object.type or self._semantics.object.category)
 
     def _failed_search_message(self, places):
         """
@@ -462,19 +578,27 @@ class Find(Action):
             return self._nobody_confirmed_message()
         if all(reason == NOT_FOUND for _, reason in places):
             source = self._semantics.source_location.id
-            return " I couldn't find {} {} the {} ".format(
-                self._searched_for(), "in" if source in self._knowledge.location_rooms else "at", source)
+            return " I couldn't find {} {} the {} ".format(self._searched_for(), self._in_or_at(), self._spoken(source))
+        return " {} ".format(self._place_sentences(places))
+
+    def _place_sentences(self, places):
+        """
+        What came of each place, one sentence per reason.
+
+        Example: [("cabinet", "not_found"), ("dinner_table", "perception_failed")] -> "I couldn't find a coke at the
+            cabinet. I could not look at the dinner table."
+        """
         sentences = {NOT_FOUND: "I couldn't find " + self._searched_for() + " at the {}.",
                      PERCEPTION_FAILED: "I could not look at the {}.",
                      UNREACHABLE: "I could not get to the {}."}
-        said = [sentences[reason].format(" and the ".join(place for place, r in places if r == reason))
+        said = [sentences[reason].format(" and the ".join(self._spoken(place) for place, r in places if r == reason))
                 for reason in (NOT_FOUND, PERCEPTION_FAILED, UNREACHABLE) if reason in [r for _, r in places]]
-        return " {} ".format(" ".join(said))
+        return " ".join(said)
 
     def _cancel(self):
         for fsm in self._find_state_machines:
             self._preempt_if_running(fsm)
-        self._preempt_if_running(getattr(self, "_navigation_state_machine", None))
+        self._preempt_if_running(self._navigation_state_machine)
 
 
 if __name__ == "__main__":

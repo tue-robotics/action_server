@@ -24,7 +24,7 @@ import sys
 # Use the code of the checkout this script is in, also when that is a git worktree
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from action_server_msgs.msg import EntityRef, Fact, Holding, StepOutcome  # noqa: E402
+from action_server_msgs.msg import EntityRef, Fact, Holding, SearchedPlace, StepOutcome  # noqa: E402
 
 from llm_client import for_job  # noqa: E402
 
@@ -52,15 +52,18 @@ def entity_ref(entity):
     return EntityRef(id=entity_id, type=entity_type or entity_id.split("-")[0])
 
 
-def outcome(action, number, reason="", entities=(), facts=()):
+def outcome(action, number, reason="", entities=(), facts=(), searched=()):
     """
     What the action server reports of one step that ran for planned step `number`
 
     Example: outcome("pick-up", 2, "grasp_failed", ["apple-3"], [("holding", ARM, "apple-3", FALSE)])
+    Example: outcome("find", 1, "perception_failed", searched=[("cabinet", "not_found"), ("dinner_table",
+        "perception_failed")]) (37u: what came of each place)
     """
     return StepOutcome(action=action, step=number, succeeded=not reason, reason=reason,
                        entities=[entity_ref(e) for e in entities],
-                       effects=[Fact(predicate=f[0], arguments=list(f[1:-1]), state=f[-1]) for f in facts])
+                       effects=[Fact(predicate=f[0], arguments=list(f[1:-1]), state=f[-1]) for f in facts],
+                       searched=[SearchedPlace(place=place, reason=r) for place, r in searched])
 
 
 def holding(entity):
@@ -116,13 +119,33 @@ def problems_of(answer, statuses, require=(), forbid=(), replan=True):
 
 #: name, command, the tries that ran (planned steps, outcomes), what is held at the end, check of the answer
 CASES = [
+    # 37t: the command named the place: look there once more (the detector may have missed it), or tell and ask
     ("not_found", "bring me an apple from the kitchen cabinet",
      [([step("find", object="apple", source="kitchen_cabinet"), step("pick-up", object="apple"),
         step("hand-over", object="apple", person="operator")],
-       [outcome("find", 1, "not_found")])], [],
-     lambda a: problems_of(a, ["ok", "needs_clarification"],
-                           require=[("hand-over", {"person": "operator"}, "still bring it")],
-                           forbid=[("find", {"source": "kitchen_cabinet"}, "looks where it failed again")])),
+       [outcome("find", 1, "not_found", searched=[("kitchen_cabinet", "not_found")])])], [],
+     lambda a: problems_of(a, ["ok", "needs_clarification", "unsupported"],
+                           require=[("find", {"source": "kitchen_cabinet"}, "look once more where the command said"),
+                                    ("hand-over", {"person": "operator"}, "still bring it")])),
+
+    # 37t: looked there twice: tell the person and ask where, never a third look nor somewhere the command did not say
+    ("not_found_twice", "bring me an apple from the kitchen cabinet",
+     [([step("find", object="apple", source="kitchen_cabinet"), step("pick-up", object="apple"),
+        step("hand-over", object="apple", person="operator")],
+       [outcome("find", 1, "not_found", searched=[("kitchen_cabinet", "not_found")])])] * 2, [],
+     lambda a: problems_of(a, ["unsupported", "needs_clarification"],
+                           forbid=[("find", {"source": "kitchen_cabinet"}, "a third look where it failed twice")])),
+
+    # 37t, 37u: the dinner table could not be looked at: once more there only, not the cabinet where it was not
+    ("perception_failed", "bring me a coke from the kitchen",
+     [([step("find", object="coke", source="kitchen"), step("pick-up", object="coke"),
+        step("hand-over", object="coke", person="operator")],
+       [outcome("find", 1, "perception_failed", searched=[("kitchen_cabinet", "not_found"),
+                                                          ("dinner_table", "perception_failed")])])], [],
+     lambda a: problems_of(a, ["ok", "unsupported"],
+                           require=[("find", {"source": "dinner_table"}, "look once more where it could not look")],
+                           forbid=[("find", {"source": "kitchen_cabinet"}, "looks where it saw no coke"),
+                                   ("find", {"source": "kitchen"}, "searches the whole kitchen again")])),
 
     ("grasp_failed", "bring me an apple from the dinner table",
      [([step("find", object="apple", source="dinner_table"), step("pick-up", object="apple", source="dinner_table"),

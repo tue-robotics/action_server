@@ -9,10 +9,10 @@ tue_robocup (Outcome, Reason).
 Example: "bring me an apple from the dinner table" runs find, pick-up, navigate-to and hand-over. When the grasp fails,
 the task ends with two outcomes
 
-    find     succeeded                  entities [apple-3 (apple)]   "I found a apple"
+    find     succeeded                  entities [apple-3 (apple)]   "I found an apple"
     pick-up  failed, grasp_failed       entities [apple-3 (apple)]   "I could not pick up the apple."
 
-and the report is "I found a apple. I could not pick up the apple. I am not holding anything."
+and the report is "I found an apple. I could not pick up the apple. I am not holding anything."
 
 The shape follows the ROS convention for the result of an action: a terminal status plus an error code from a fixed
 list in the message, as actionlib's GoalStatus (SUCCEEDED, ABORTED, PREEMPTED) with the result codes of move_base_flex
@@ -104,7 +104,7 @@ def step_outcome(action, result, step=0):
                        searched=[SearchedPlace(place=place, reason=reason) for place, reason in result.searched])
 
 
-def failed_outcome(action, reason, message="", entities=(), step=0):
+def failed_outcome(action, reason, message="", entities=(), step=0, searched=()):
     """
     An outcome of a step that failed for a reason found outside the action (set-up, crash, cancel, timeout).
 
@@ -116,16 +116,18 @@ def failed_outcome(action, reason, message="", entities=(), step=0):
     :param message: what the robot says about it; empty to use REASON_SENTENCES
     :param entities: EntityRef of what the step had found or handled
     :param step: number of the recipe's action the step belongs to (1 = the first), 0 when none
+    :param searched: (place, reason) of the places a find had searched (37u), so that a stopped find still tells them
     """
     return StepOutcome(action=action, step=step, succeeded=False, reason=reason, message=message.strip(),
-                       entities=[e for e in entities if e is not None])
+                       entities=[e for e in entities if e is not None],
+                       searched=[SearchedPlace(place=place, reason=r) for place, r in searched])
 
 
 def _as_sentence(text):
     """
     A message of an action as one sentence: spaces tidied, a full stop added when it has none.
 
-    Example: " I found a apple " -> "I found a apple."
+    Example: " I found an apple " -> "I found an apple."
     """
     text = " ".join(text.split())
     if text and text[-1] not in ".!?":
@@ -151,9 +153,9 @@ def report(outcomes, held):
     What the robot says when a task ends, built from the outcomes (never by a language model, so it cannot claim more
     than happened).
 
-    - Every step succeeded: what the steps said, e.g. "I found a apple. I picked up the apple."
+    - Every step succeeded: what the steps said, e.g. "I found an apple. I picked up the apple."
     - A step failed: what the step before it did, what failed and why, and what the robot holds now, e.g.
-      "I found a apple. I could not pick up the apple. I am not holding anything."
+      "I found an apple. I could not pick up the apple. I am not holding anything."
 
     :param outcomes: StepOutcome per step that ran, in order
     :param held: Holding per arm that holds something

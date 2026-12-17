@@ -97,6 +97,21 @@ class TestStoppingSteps(unittest.TestCase):
         self.assertEqual([("navigate-to", False, outcomes.TIMEOUT)],
                          [(o.action, o.succeeded, o.reason) for o in result.outcomes])
 
+    def test_a_stopped_find_still_tells_the_places_it_searched(self, *_):
+        # 37u: the planner retries only what was not searched, also after a timeout
+        def find_stopped_after_the_cabinet(task_manager):
+            task_manager.stop_requested.wait(5.0)
+            result = ActionResult(succeeded=False)
+            result.searched = [("cabinet", "not_found")]
+            return result
+
+        server = self._server([("Find", find_stopped_after_the_cabinet)])
+        server._step_time_limits["find"] = 0.3
+        server._add_action_cb(GOAL)
+        (outcome,) = self._ended(server, "set_aborted").outcomes
+        self.assertEqual((outcomes.TIMEOUT, [("cabinet", "not_found")]),
+                         (outcome.reason, [(p.place, p.reason) for p in outcome.searched]))
+
     def test_a_step_is_told_its_deadline(self, *_):
         # 37y: the step's limit from when it starts, in the server's clock, so that it can end before it is stopped
         server = self._server([("NavigateTo", succeeds)])

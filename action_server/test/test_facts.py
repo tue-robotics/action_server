@@ -21,7 +21,7 @@ from robot_skills.arm.arms import GripperTypes  # noqa: E402
 from robot_skills.arm.grasp_sensor import GripperMeasurement  # noqa: E402
 from robot_skills import vlm  # noqa: E402
 
-from action_server import facts, outcomes  # noqa: E402
+from action_server import facts, outcomes, step_limits  # noqa: E402
 from action_server import server as server_module  # noqa: E402
 from action_server.actions import find, hand_over, navigate_to, pick_up, place  # noqa: E402
 from action_server.actions.action import ActionResult, ConfigurationResult  # noqa: E402
@@ -55,7 +55,8 @@ def robot_with_arm(holds=None, senses=GripperMeasurement.HOLDING, entity_in_worl
     entities = {"apple-3": APPLE, "fridge": furniture("fridge", "fridge")}
     robot = SimpleNamespace(robot_name="hero", _arms={"arm_center": arm}, get_arm=mock.Mock(return_value=public_arm),
                             ed=SimpleNamespace(get_entity=lambda uuid: entities.get(uuid) if entity_in_world_model
-                                               else None))  # fmt: skip
+                                               else None),
+                            move_to_inspect_pose=mock.Mock(return_value=True))  # every robot (robot.Robot)  # fmt: skip
     if vlm_checks is not None:
         from robot_skills.mockbot import Vlm
 
@@ -248,11 +249,12 @@ class TestVlmFacts(unittest.TestCase):
     def test_the_robot_looks_at_the_entity_then_asks_about_it(self):
         robot = robot_with_arm(vlm_checks={"is the fridge open?": "yes"})
         order, answer = [], robot.vlm.check.side_effect
+        robot.move_to_inspect_pose.side_effect = lambda *args, **kwargs: order.append("pose") or True
         robot.head.look_at_point.side_effect = lambda *args, **kwargs: order.append("look")
         robot.head.wait_for_motion_done.side_effect = lambda *args, **kwargs: order.append("wait")
         robot.vlm.check.side_effect = lambda *args, **kwargs: order.append("check") or answer(*args, **kwargs)
         self.assertEqual(TRUE, check_fact(self.OPEN, robot))
-        self.assertEqual(["look", "wait", "check"], order)
+        self.assertEqual(["pose", "look", "wait", "check"], order)  # area 11: the robot's own pose for a high area
         looked_at = robot.head.look_at_point.call_args[0][0]
         self.assertEqual(((1.0, 0.0, 0.4), "map"), (tuple(looked_at.vector), looked_at.header.frame_id))  # its middle
         (question, entity), options = robot.vlm.check.call_args
@@ -358,6 +360,32 @@ class TestJudgingByEffects(unittest.TestCase):
         self.assertEqual([("open", FALSE)], [(e.predicate, e.state) for e in outcome.effects])
         outcome, _ = self._run([opened], "set_succeeded", vlm_checks={})
         self.assertEqual([("open", UNKNOWN)], [(e.predicate, e.state) for e in outcome.effects])
+
+    def test_each_effect_is_checked_within_the_effect_check_limit(self, *_):
+        # review r3 F9: the server gives every check of an effect the "effect-check" step limit (a VLM fact: look, ask)
+        with mock.patch.object(server_module, "check_fact", return_value=TRUE) as check:
+            self._run([self.HOLDING], "set_succeeded")
+        self.assertEqual(step_limits.step_time_limit("effect-check"), check.call_args[0][2])
+
+    def test_a_cancel_during_an_effect_check_ends_the_task_cancelled_and_the_server_takes_the_next(self, *_):
+        # area 11: the check runs in the server's thread within its limit; a cancel then stops the task after it
+        self.robot = robot_with_arm(holds=APPLE)
+        server = server_module.Server(self.robot)
+
+        def checked_while_cancelled(fact, robot, limit):
+            server._cancel()
+            return TRUE
+
+        server._task_manager = OneStepTaskManager("PickUp", ActionResult(succeeded=True, message="Picked up."),
+                                                  [self.HOLDING])  # fmt: skip
+        with mock.patch.object(server_module, "check_fact", side_effect=checked_while_cancelled):
+            server._add_action_cb(self.GOAL)
+        (result,), _ = server._action_server.set_preempted.call_args
+        self.assertEqual(outcomes.CANCELLED, result.outcomes[-1].reason)
+        self.assertFalse(server._is_busy())
+        server._task_manager = OneStepTaskManager("PickUp", ActionResult(succeeded=True, message="Picked up."), [])
+        server._add_action_cb(self.GOAL)  # the next task runs
+        server._action_server.set_succeeded.assert_called()
 
     def test_true_effects_are_listed(self, *_):
         outcome, _ = self._run([self.HOLDING], "set_succeeded")

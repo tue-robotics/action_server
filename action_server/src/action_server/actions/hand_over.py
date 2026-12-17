@@ -1,6 +1,7 @@
 import rospy
-from robot_smach_states.util.entity_descriptions import spoken_name
+from robot_smach_states.util.entity_descriptions import spoken_name, spoken_place, with_article
 
+from ..llm.schema import OPERATOR, SOMEONE
 from .action import Action, ConfigurationData
 from ..facts import Fact, arm_name_of
 
@@ -123,6 +124,21 @@ class HandOver(Action):
                 return description.category
         return "object"
 
+    def _receiver(self):
+        """
+        Who HERO handed the object to, as said: "you" (the operator), a person's name, "the person" (a described
+        person: the find told what it could check of them, the hand-over checks nothing), or the place it went to.
+
+        Example: {"type": "person", "attributes": {"garment": "t_shirt"}} -> "the person"; {"id": "anna"} -> "anna";
+            {"id": "dinner_table"} -> "the dinner table"
+        """
+        target = self.semantics.target_location
+        if target.id == OPERATOR:
+            return "you"
+        if target.type == "person" or target.attributes or target.id in (None, SOMEONE):
+            return target.id if target.id not in (None, SOMEONE) else "the person"
+        return "the {}".format(spoken_place(target.id, self._knowledge))
+
     def _handover(self):
         """
         Hand the held object to the person in front of HERO, and empty the gripper.
@@ -195,13 +211,11 @@ class HandOver(Action):
         arm_name = arm_name_of(self._robot, self._arm)
         if arm_name:
             self._effects = [Fact("hand-empty", arm_name)]
-        if self.semantics.source_location:
-            self._execute_result.message += " I brought a {} from {} to {}. ".format(self._object_name(),
-                                                                                     self.semantics.source_location.id,
-                                                                                     self.semantics.target_location.id)
-        else:
-            self._execute_result.message += " I brought a {} to {}. ".format(self._object_name(),
-                                                                             self.semantics.target_location.id)
+        source = self.semantics.source_location
+        self._execute_result.message += " I brought {}{} to {}. ".format(
+            with_article(self._object_name()),
+            " from the {}".format(spoken_place(source.id, self._knowledge)) if source and source.id else "",
+            self._receiver())
         if not person_took_it:
             self._execute_result.message += " Nobody took it from my gripper, so I let go of it. "
 

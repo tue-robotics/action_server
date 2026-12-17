@@ -239,8 +239,10 @@ class Server(object):
                 if stop_reason is not None:
                     # The server stopped this step: its own result does not count
                     entities = action_result.entities if action_result is not None else []
+                    searched = action_result.searched if action_result is not None else []
                     self._result.outcomes.append(failed_outcome(step_name, stop_reason, entities=entities,
-                                                                step=self._task_manager.running_step))
+                                                                step=self._task_manager.running_step,
+                                                                searched=searched))  # fmt: skip
                     self._result.result = action_server_msgs.msg.TaskResult.RESULT_TASK_EXECUTION_FAILED
                     self._finish(preempted=stop_reason == CANCELLED)
                     self._task_manager.clear()

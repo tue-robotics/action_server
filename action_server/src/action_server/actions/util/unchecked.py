@@ -18,3 +18,12 @@ def cannot_check_sentence(attributes):
     """
     return "I cannot see the {} of people yet, so I will not look at that.".format(_listed(attributes))
 
+
+def not_checked_sentence(attributes):
+    """
+    What the robot tells after a search, about the attributes of the person found that it did not check.
+
+    >>> not_checked_sentence(["garment", "clothing_color"])
+    'I could not check their garment or clothing color.'
+    """
+    return "I could not check their {}.".format(_listed(attributes))

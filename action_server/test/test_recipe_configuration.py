@@ -109,7 +109,12 @@ def _configure_in_child(robot, recipe, queue, holding=None, attribute_sources=No
                                                 if _person_search(action)],
                        "searches_report_to_find": [_search_reports_to_find(action)
                                                    for action in task_manager._action_sequence
-                                                   if _person_search(action)]})
+                                                   if _person_search(action)],
+                       "person_ids": [action._semantics.object.id for action in task_manager._action_sequence
+                                      if _person_search(action)],
+                       "navigation": [type(action._navigation_state_machine).__name__
+                                      for action in task_manager._action_sequence
+                                      if action.get_name() == "NavigateTo"]})
         except Exception as e:  # a crash is a result too
             queue.put({"succeeded": False, "missing_field": "", "message": "crashed: {}: {}".format(
                 type(e).__name__, e), "chain": []})
@@ -481,6 +486,27 @@ class TestDescribedPeople(RecipeTestCase):
         target = dict(self.WAVING, location=room("living_room"))
         self.assertSearch([{"action": "navigate-to", "target-location": target}],
                           ["Find", "NavigateTo"], [({"gesture": "waving"}, "FindFirstPerson")])
+
+    def test_an_unnamed_person_keeps_no_name(self):
+        """The find of a described person keeps the recipe's id (none), so that it reports "a person" or the description,
+        not "someone" (area 11 simulation: "I found someone in the kitchen")"""
+        recipe = [{"action": "find", "object": self.WAVING, "source-location": room("kitchen")}]
+        self.assertEqual([None], configure(recipe)["person_ids"])
+        recipe = [{"action": "find", "object": person("anna"), "source-location": room("kitchen")}]
+        self.assertEqual(["anna"], configure(recipe)["person_ids"])
+
+    def test_navigate_to_what_a_find_found_drives_to_within_the_robots_distance_of_it(self):
+        """Every entity from the step before, a person or an object, is driven to within the robot's approach distance
+        of its shape, or of its position when it has none (NavigateToObserve). A person in ED has no shape, so no area
+        'near' (area 11 simulation: the drive to the found person was unreachable, 'it doesn't have a shape'; design
+        review: decided by the entity, not by its type's name)"""
+        go_there = {"action": "navigate-to", "target-location": IT}
+        for found in ({"action": "find", "object": self.WAVING, "source-location": room("kitchen")},
+                      {"action": "find", "object": COKE, "source-location": at("dinner_table")}):  # fmt: skip
+            self.assertEqual(["NavigateToObserve"], configure([found, go_there])["navigation"], found["object"])
+        target = dict(self.WAVING, location=room("living_room"))
+        self.assertEqual(["NavigateToObserve"],
+                         configure([{"action": "navigate-to", "target-location": target}])["navigation"])
 
     def test_an_attribute_no_source_of_the_robot_judges_is_said_to_be_unchecked(self):
         """The unchecked attributes follow the robot's sources (skills.yaml), not a fixed list (37k, 37s)"""

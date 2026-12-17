@@ -2,6 +2,8 @@
 """
 Score the VLM tools (robot_skills.vlm: describe and check) on photos with known answers, the way the robot asks them:
 every photo scaled to the robot camera's resolution, every subject shown in every view (LLM_PLANNING_DISCUSSION.md 37m).
+Every person is also asked the robot's own questions (37w: vlm_person_questions.md of its bringup, one per attribute
+value, in the view the robot asks them): "person_check", scored per attribute.
 
     vlm_photo_eval.py                                every photo and view, boxes from the expected answers
     vlm_photo_eval.py --label qwen3.5-4b --output qwen3.5-4b.json
@@ -41,9 +43,11 @@ import yaml  # noqa: E402
 
 from llm_client import BackendError, SettingsError, for_job  # noqa: E402
 from robot_skills import vlm  # noqa: E402
+from robot_smach_states.util.attribute_sources import person_check_question  # noqa: E402
 from robot_smach_states.util.entity_descriptions import (  # noqa: E402
     OBJECT_ATTRIBUTE_MEANINGS,
     PERSON_ATTRIBUTE_MEANINGS,
+    PERSON_ATTRIBUTES,
     object_attributes_to_describe,
     person_attributes_to_describe,
 )
@@ -55,8 +59,9 @@ EXPECTED_FILE = "expected_vlm_answers.yaml"
 DETECTIONS_FILE = "detections.json"
 #: The robot camera's longest side (HERO's head camera: 640 x 480)
 ROBOT_LONG_SIDE = 640
-#: How the subject of a describe is named: never by what it is, which would give the answer away
-DESCRIBE_SUBJECT = {"person": "the person", "object": "the object"}
+#: The kinds of subject describe is asked about (furniture is only checked); each named as the robot names it (vlm.yaml
+#: subjects: never by what it is, which would give the answer away)
+DESCRIBED_KINDS = ("person", "object")
 #: A detector's box is that of a subject when it overlaps it this much (intersection over union)
 MATCHING_IOU = 0.5
 
@@ -140,13 +145,34 @@ def describe_request(kind, knowledge):
     return None
 
 
-def plan_requests(expected, args, detections):
+#: The view the robot asks its person questions in: check's own default for a subject with a region (vlm.check)
+ROBOT_VIEW = "robot"
+
+
+def robot_person_checks(subject, questions):
+    """
+    The robot's questions about a person (37w): for each labelled attribute every value of its list, expected yes when
+    the labels accept it.
+
+    Example: robot_person_checks({"describe": {"pose": ["sitting"]}}, {"pose": "Is the person {{value}}?"}) ->
+        [("pose", "sitting", "Is the person sitting?", True), ("pose", "standing", ..., False), ("pose", "lying", ...)]
+
+    :return: list of (attribute, value, question, expected)
+    """
+    return [(name, value, person_check_question(questions, name, value), value in accepted)
+            for name, accepted in (subject.get("describe") or {}).items() if name in questions
+            for value in PERSON_ATTRIBUTES[name]]  # fmt: skip
+
+
+def plan_requests(expected, args, detections, questions=None):
     """
     Every request of this run, without sending one: per photo, per box source, per subject, describe and its checks in
     every view; the photo's own checks once, on the whole photo.
 
+    :param questions: the robot's person questions (vlm.load_person_questions); None: no person_check
     :return: list of dicts, each one request: photo, boxes ("expected" / "detector"), subject (index), kind, view, task
-        ("describe" / "check"), question and expected (checks), accepted (describe), box, label (the detector's)
+        ("describe" / "check" / "person_check"), question and expected (checks), accepted (describe), attribute and
+        value (person_check), box, label (the detector's)
     """
     requests = []
     for photo, entry in expected["photos"].items():
@@ -161,12 +187,16 @@ def plan_requests(expected, args, detections):
                           "name": subject["subject"], "box": found[0] if found else None,
                           "label": found[1] if found else None}  # fmt: skip
                 for view in args.views:
-                    if subject.get("describe") and subject["kind"] in DESCRIBE_SUBJECT:
+                    if subject.get("describe") and subject["kind"] in DESCRIBED_KINDS:
                         requests.append(dict(common, task="describe", view=view, accepted=subject["describe"]))
                     for check in subject.get("checks") or []:
                         if check["expected"] is not None:
                             requests.append(dict(common, task="check", view=view, question=check["question"],
                                                  expected=check["expected"]))  # fmt: skip
+                if questions and subject["kind"] == "person":
+                    for name, value, question, wanted in robot_person_checks(subject, questions):
+                        requests.append(dict(common, task="person_check", view=ROBOT_VIEW, attribute=name, value=value,
+                                             question=question, expected=wanted))  # fmt: skip
         for check in entry.get("checks") or []:
             if check["expected"] is not None:
                 requests.append({"photo": photo, "boxes": "none", "subject": None, "kind": None, "name": None,
@@ -214,13 +244,13 @@ def send(job, config, request, photos, knowledge):
         subject_region = vlm.region(*[v * factor for v in request["box"]]) if request["box"] else None
         if request["task"] == "describe":
             attributes, meanings = describe_request(request["kind"], knowledge)
-            answer = vlm.describe(job, config, image, attributes, DESCRIBE_SUBJECT[request["kind"]], subject_region,
+            answer = vlm.describe(job, config, image, attributes, config.subjects[request["kind"]], subject_region,
                                   request["view"], meanings)  # fmt: skip
             result["answer"] = {name: list(a) for name, a in answer.answers.items()}
             result["correct"] = judge_description(result["answer"], request["accepted"])
         else:
-            answer = vlm.check(job, config, image, request["question"], request["name"], subject_region,
-                               request["view"])  # fmt: skip
+            view = None if request["view"] == ROBOT_VIEW else request["view"]  # the robot's: check's default
+            answer = vlm.check(job, config, image, request["question"], request["name"], subject_region, view)
             result["answer"] = [answer.answer, answer.seen]
             result["correct"] = judge_check(answer.answer, request["expected"])
         result["measured"] = record(answer.completion)
@@ -270,10 +300,12 @@ def scores(results):
 
     :return: OrderedDict with "describe" ({(boxes, view): {"correct", "wrong", "declined", "missed", "failed"}}),
         "attributes" ({(boxes, view, attribute): {...}}), "check" ({(boxes, view): {"yes": [right, n], "no": [...],
-        "declined", "missed", "failed"}})
+        "declined", "missed", "failed"}}; the robot's person questions under the view "robot"), "person_check"
+        ({(boxes, attribute): the same as check})
     """
     describe, attributes = defaultdict(lambda: defaultdict(int)), defaultdict(lambda: defaultdict(int))
     check = defaultdict(lambda: {"yes": [0, 0], "no": [0, 0], "declined": 0, "missed": 0, "failed": 0})
+    person_check = defaultdict(lambda: {"yes": [0, 0], "no": [0, 0], "declined": 0, "missed": 0, "failed": 0})
     for r in results:
         key = (r["boxes"], r["view"])
         if r["task"] == "describe":
@@ -283,14 +315,19 @@ def scores(results):
                 describe[key][outcome] += 1
                 attributes[key + (name,)][outcome] += 1
         else:
-            if r.get("missed") or r.get("failure"):
-                check[key]["missed" if r.get("missed") else "failed"] += 1
-                continue
-            side = check[key]["yes" if r["expected"] else "no"]
-            side[1] += 1
-            side[0] += r["correct"] == "correct"
-            check[key]["declined"] += r["correct"] == "declined"
-    return OrderedDict([("describe", describe), ("attributes", attributes), ("check", check)])
+            tables = [check[key]] + (
+                [person_check[(r["boxes"], r["attribute"])]] if r["task"] == "person_check" else []
+            )
+            for table in tables:
+                if r.get("missed") or r.get("failure"):
+                    table["missed" if r.get("missed") else "failed"] += 1
+                    continue
+                side = table["yes" if r["expected"] else "no"]
+                side[1] += 1
+                side[0] += r["correct"] == "correct"
+                table["declined"] += r["correct"] == "declined"
+    return OrderedDict([("describe", describe), ("attributes", attributes), ("check", check),
+                        ("person_check", person_check)])  # fmt: skip
 
 
 def accuracy(counts):
@@ -330,7 +367,12 @@ def print_scores(results, out=sys.stdout):
         out.write("  {:9s} {:8s} {:5s} {:4d}/{:<4d} {:5d}/{:<4d} {:8d} {:7d} {:7d}  {:8.2f}\n".format(
             boxes, view, "", c["yes"][0], c["yes"][1], c["no"][0], c["no"][1], c["declined"], c["missed"], c["failed"],
             balanced(c) or 0))  # fmt: skip
-    for task in ("describe", "check"):
+    out.write("\nperson_check (the robot's questions) yes right   no right  declined  missed  failed  balanced\n")
+    for (boxes, attribute), c in sorted(s["person_check"].items()):
+        out.write("  {:9s} {:15s} {:4d}/{:<4d} {:5d}/{:<4d} {:8d} {:7d} {:7d}  {:8.2f}\n".format(
+            boxes, attribute, c["yes"][0], c["yes"][1], c["no"][0], c["no"][1], c["declined"], c["missed"],
+            c["failed"], balanced(c) or 0))  # fmt: skip
+    for task in ("describe", "check", "person_check"):
         measured = [r["measured"] for r in results if r["task"] == task and r.get("measured")]
         out.write("\n{:8s} {}".format(task, summary(measured)))
     out.write("\n")
@@ -368,6 +410,13 @@ def rejudge(results, expected):
             result["accepted"] = subject["describe"]
             if result.get("answer"):
                 result["correct"] = judge_description(result["answer"], result["accepted"])
+        elif result["task"] == "person_check":
+            accepted = ((subject or {}).get("describe") or {}).get(result["attribute"])
+            if accepted is None:
+                continue
+            result["expected"] = result["value"] in accepted
+            if result.get("answer"):
+                result["correct"] = judge_check(result["answer"][0], result["expected"])
         else:
             checks = (subject or entry).get("checks") or []
             now = [c["expected"] for c in checks if c["question"] == result.get("question")]  # a run from before: none
@@ -421,7 +470,7 @@ def main():
     parser.add_argument("--views", nargs="+", default=list(vlm.views.SUBJECT_VIEWS), choices=vlm.views.SUBJECT_VIEWS)
     parser.add_argument("--boxes", nargs="+", default=["expected"], choices=["expected", "detector"])
     parser.add_argument("--full-size", action="store_true", help="show the photos at their own size")
-    parser.add_argument("--workers", type=int, default=1, help="requests at the same time (the server has 2 slots)")
+    parser.add_argument("--workers", type=int, default=1, help="requests at the same time (HERO's server has 4 slots)")
     parser.add_argument("--label", help="the name of this run (the model), for --report; default the job's model")
     parser.add_argument("--output", help="write every request and answer to this JSON file")
     parser.add_argument("--report", nargs="+", metavar="JSON", help="print the scores of earlier runs; send nothing")
@@ -442,11 +491,12 @@ def main():
     knowledge = load_knowledge("common")
     try:
         job, config = for_job("vlm"), vlm.load_vlm_config()  # the robot's model, prompts and settings (the bringup's)
+        questions = vlm.load_person_questions(PERSON_ATTRIBUTES)  # the robot's person questions (37w)
     except SettingsError as e:
         print("Cannot start: {}".format(e))
         return 2
     label = args.label or job.describe()
-    requests = plan_requests(expected, args, detections)
+    requests = plan_requests(expected, args, detections, questions)
     print(
         "{}: {} requests, views {}, boxes {}{}".format(
             label, len(requests), ", ".join(args.views), ", ".join(args.boxes), ", full size" if args.full_size else ""

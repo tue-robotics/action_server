@@ -1,6 +1,6 @@
 import rospy
 
-from robot_smach_states.navigation import NavigateToSymbolic, NavigateToWaypoint
+from robot_smach_states.navigation import NavigateToObserve, NavigateToSymbolic, NavigateToWaypoint
 from robot_smach_states.util.designators import EntityByIdDesignator
 from .action import Action, ConfigurationData
 from .entity_description import resolve_entity_description
@@ -134,20 +134,14 @@ class NavigateTo(Action):
                                                                     entity_designator_area_name_map={
                                                                         entity_designator: area},
                                                                     entity_lookat_designator=entity_designator)
-        # person from context
-        elif semantics.target_location.type == 'person' and context.object:
-            entity_designator = context.object.designator
-            self._navigation_state_machine = NavigateToWaypoint(self._robot,
-                                                                waypoint_designator=entity_designator,
-                                                                radius=0.7)
-            rospy.loginfo("Navigation set up for a waypoint")
-        # entity from context
+        # entity from context: a person or object a find found ("it", "them"), a described person. Within the robot's
+        # approach distance of its shape, or of its position when it has none: a person in ED has no shape, so no
+        # area such as 'near' (the area 11 simulation)
         else:
             entity_designator = context.object.designator
-            self._navigation_state_machine = NavigateToSymbolic(self._robot,
-                                                                entity_designator_area_name_map={
-                                                                    entity_designator: "near"},
-                                                                entity_lookat_designator=entity_designator)
+            self._navigation_state_machine = NavigateToObserve(self._robot, entity_designator,
+                                                               radius=self._robot.base.approach_distance)
+            rospy.loginfo("Navigation set up for an entity from the step before")
 
         # The location HERO will be at, marked so that a following hand-over or place there does not drive again (see
         # util/carrying.py, reached). A copy: the target-location dict belongs to the action that asked for this drive.

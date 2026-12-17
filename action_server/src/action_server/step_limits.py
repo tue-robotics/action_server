@@ -11,7 +11,7 @@ seconds of ROS time: simulated time in simulation, so a slow simulator does not 
 #: Seconds a step of each action may take, by the action's name in the recipe. Starting values, to tune from logs.
 STEP_TIME_LIMITS = {
     "navigate-to": 120.0,
-    "find": 180.0,  # the search, and asking up to 2 people who might fit (37v, 37y: 2 x 45 s kept for it)
+    "find": 300.0,  # a room of 3 places took 159 s in simulation (area 11), + asking 2 people (2 x 45 s, 37y)
     "pick-up": 180.0,  # includes driving to the object
     "place": 120.0,
     "hand-over": 90.0,  # three waits of 10 s for the person to take the object, and three arm motions

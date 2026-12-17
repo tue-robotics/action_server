@@ -18,6 +18,7 @@
   <exec_depend>action_server_msgs</exec_depend>
   <exec_depend>actionlib</exec_depend>
   <exec_depend>challenge_presentation</exec_depend>
+  <exec_depend>challenge_storing_groceries</exec_depend>
   <exec_depend>ed_python</exec_depend>
   <exec_depend>grammar_parser</exec_depend>
   <exec_depend>pykdl_ros</exec_depend>

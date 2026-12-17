@@ -191,6 +191,33 @@ class TestVlmPhotoEval(unittest.TestCase):
                          [r["correct"] for r in judged])  # fmt: skip
         self.assertEqual("wrong", ran[0]["correct"])  # the run itself is not changed
 
+    PERSON = {"photos": {"person/c.jpeg": {"subjects": [
+        {"subject": "the person", "kind": "person", "box": [10, 10, 100, 300],
+         "describe": {"pose": ["sitting"], "gesture": ["waving", "raising_left_arm"]}}]}}}  # fmt: skip
+    QUESTIONS = {"pose": "Is the person {{value}}?", "gesture": "Is the person {{value}}?"}
+
+    def test_every_person_is_asked_the_robots_questions_for_every_value(self):
+        # 37w: what the robot asks, in its own view; yes where the labels accept the value
+        requests = self.script.plan_requests(self.PERSON, self.args(views=["crop"]), {}, self.QUESTIONS)
+        asked = {(r["attribute"], r["value"]): (r["question"], r["expected"], r["view"])
+                 for r in requests if r["task"] == "person_check"}  # fmt: skip
+        self.assertEqual(3 + 5, len(asked))  # every pose and every gesture of PERSON_ATTRIBUTES
+        self.assertEqual(("Is the person raising their left arm?", True, "robot"), asked[("gesture", "raising_left_arm")])
+        self.assertEqual(("Is the person standing?", False, "robot"), asked[("pose", "standing")])
+        self.assertEqual([], [r for r in self.script.plan_requests(self.PERSON, self.args(views=["crop"]), {})
+                              if r["task"] == "person_check"])  # without the robot's questions: none
+
+    def test_the_robots_questions_are_scored_per_attribute_and_judged_again(self):
+        s = self.script
+        ran = [{"photo": "person/c.jpeg", "subject": 0, "task": "person_check", "attribute": "pose", "value": v,
+                "question": "Is the person {}?".format(v), "expected": None, "answer": [a, ""], "boxes": "expected",
+                "view": "robot"} for v, a in (("sitting", "yes"), ("standing", "yes"), ("lying", "no"))]  # fmt: skip
+        judged = s.rejudge(ran, self.PERSON)
+        self.assertEqual([True, False, False], [r["expected"] for r in judged])
+        scores = s.scores(judged)
+        self.assertAlmostEqual((1.0 + 0.5) / 2, s.balanced(scores["person_check"][("expected", "pose")]))
+        self.assertAlmostEqual((1.0 + 0.5) / 2, s.balanced(scores["check"][("expected", "robot")]))
+
     def test_an_attribute_added_to_the_expected_answers_after_a_run_is_left_out(self):
         """Regression (review D10): an attribute the run did not ask about raised KeyError in --report"""
         ran = [{"photo": "table/a.jpeg", "subject": 0, "task": "describe", "answer": {"type": ["coke", ""]},
